@@ -1163,10 +1163,7 @@ func (t *Torrent) numPiecesOption() g.Option[pieceIndex] {
 // loaded (e.g. magnet that hasn't fetched metadata yet) — callers that need
 // to be conservative should also check haveInfo().
 func (t *Torrent) isPrivate() bool {
-	if t.info == nil {
-		return false
-	}
-	return t.info.Private != nil && *t.info.Private
+	return t.Private()
 }
 
 // Returns a run-time generated MetaInfo that includes the info bytes and
@@ -2266,7 +2263,7 @@ func (t *Torrent) deletePeerConn(c *PeerConn) (ret bool) {
 	// Avoid adding a drop event more than once. Probably we should track whether we've generated
 	// the drop event against the PexConnState instead.
 	if ret {
-		if !t.cl.config.DisablePEX {
+		if t.peerExchangeEnabled() {
 			t.pex.Drop(c)
 		}
 	}
@@ -2547,6 +2544,10 @@ func (t *Torrent) consumeDhtAnnouncePeers(pvs <-chan dht.PeersValues) {
 // calls a private one that is much more modern. Both v1 and v2 info hashes are announced if they
 // exist.
 func (t *Torrent) AnnounceToDht(s DhtServer) (done <-chan struct{}, stop func(), err error) {
+	if t.Private() {
+		err = errors.New("torrent is private")
+		return
+	}
 	var ihs [][20]byte
 	t.cl.lock()
 	t.eachShortInfohash(func(short [20]byte) {
@@ -2772,7 +2773,7 @@ func (t *Torrent) addPeerConn(c *PeerConn) (err error) {
 	t.conns[c] = struct{}{}
 	t.cl.event.Broadcast()
 	// We'll never receive the "p" extended handshake parameter.
-	if !t.cl.config.DisablePEX && !c.PeerExtensionBytes.SupportsExtended() {
+	if t.peerExchangeEnabled() && !c.PeerExtensionBytes.SupportsExtended() {
 		t.pex.Add(c)
 	}
 	return nil

@@ -1433,7 +1433,7 @@ func (c *PeerConn) onReadExtendedMsg(id pp.ExtensionNumber, payload []byte) (err
 			t.updateMetadataSize()
 		}
 		c.requestPendingMetadata()
-		if !t.cl.config.DisablePEX {
+		if t.peerExchangeEnabled() {
 			// The extended handshake can be repeated, only list the conn once.
 			if !c.pex.Listed {
 				t.pex.Add(c) // we learnt enough now

@@ -34,6 +34,16 @@ func (t *Torrent) Info() (info *metainfo.Info) {
 	return
 }
 
+// Private reports whether the torrent's metainfo carries BEP 27's private=1 flag.
+func (t *Torrent) Private() bool {
+	info := t.Info()
+	return info != nil && info.Private != nil && *info.Private
+}
+
+func (t *Torrent) peerExchangeEnabled() bool {
+	return !t.cl.config.DisablePEX && !t.Private()
+}
+
 // Returns a Reader bound to the torrent's data. All read calls block until the data requested is
 // actually available. Note that you probably want to ensure the Torrent Info is available first.
 func (t *Torrent) NewReader() Reader {

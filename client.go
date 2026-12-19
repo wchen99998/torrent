@@ -1306,7 +1306,7 @@ func (t *Torrent) runHandshookConn(pc *PeerConn) error {
 		return fmt.Errorf("adding connection: %w", err)
 	}
 	defer t.dropConnection(pc)
-	pc.addBuiltinLtepProtocols(!cl.config.DisablePEX)
+	pc.addBuiltinLtepProtocols(t.peerExchangeEnabled())
 	for _, cb := range pc.callbacks.PeerConnAdded {
 		cb(pc)
 	}
@@ -1432,7 +1432,7 @@ func (pc *PeerConn) sendInitialMessages() {
 	if pc.fastEnabled() && t.haveInfo() {
 		pc.sendAllowedFastSet()
 	}
-	if pc.PeerExtensionBytes.SupportsDHT() && cl.config.Extensions.SupportsDHT() && cl.haveDhtServer() {
+	if pc.PeerExtensionBytes.SupportsDHT() && cl.config.Extensions.SupportsDHT() && cl.haveDhtServer() && !t.Private() {
 		pc.write(pp.Message{
 			Type: pp.Port,
 			Port: cl.dhtPort(),
@@ -1972,7 +1972,7 @@ func (cl *Client) onDHTAnnouncePeer(ih metainfo.Hash, ip net.IP, port int, portO
 	cl.lock()
 	defer cl.unlock()
 	t := cl.torrentsByShortHash[ih]
-	if t == nil {
+	if t == nil || t.Private() {
 		return
 	}
 	t.addPeers([]PeerInfo{{
