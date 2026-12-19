@@ -220,5 +220,17 @@ func TestZeroLengthReleaseRefusesNonEmptyAndPreservesNeighborPieceCompletion(t *
 
 	// 2. Releasing a genuine empty 0-byte file must NOT mark piece 0 complete (neighboring files are incomplete!).
 	qt.Assert(t, qt.IsNil(tor.MarkFileReleased(1)))
-	qt.Assert(t, qt.IsFalse(tor.Piece(info.Piece(0)).Completion().Complete))
+	p0 := tor.Piece(info.Piece(0))
+	qt.Assert(t, qt.IsFalse(p0.Completion().Complete))
+
+	// 3. Completing piece 0 (which spans [a.bin(3), empty.bin(0), existing.bin(0), b.bin(5)]) must NOT
+	// truncate the pre-existing non-empty file at existing.bin, nor flip piece 0 back to incomplete.
+	n, err := p0.WriteAt([]byte("aaabbbbb"), 0)
+	qt.Assert(t, qt.IsNil(err))
+	qt.Assert(t, qt.Equals(n, 8))
+	qt.Assert(t, qt.IsNil(p0.MarkComplete()))
+	qt.Assert(t, qt.IsTrue(p0.Completion().Complete))
+	got, err = os.ReadFile(existingPath)
+	qt.Assert(t, qt.IsNil(err))
+	qt.Assert(t, qt.Equals(string(got), "unrelated user data"))
 }

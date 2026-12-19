@@ -223,7 +223,7 @@ func (me *filePieceImpl) markIncompletePieces(file *file, size int64) {
 // Reports whether the piece holds the end of the file, and the file has data past that end. No
 // piece hash covers such data, so only the file size shows it.
 func endsTooLarge(f file, extent segments.Extent, size int64) bool {
-	return extent.End() == f.length() && size > f.length()
+	return f.length() > 0 && extent.End() == f.length() && size > f.length()
 }
 
 // Trims data past the end of the piece's files. The piece passed its hash, so that data isn't part
@@ -239,6 +239,9 @@ func (me *filePieceImpl) trimTooLarge() error {
 }
 
 func (me *filePieceImpl) trimFileTooLarge(file file, extent segments.Extent) error {
+	if file.length() == 0 {
+		return nil
+	}
 	file.mu.Lock()
 	defer file.mu.Unlock()
 	if file.released {
