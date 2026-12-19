@@ -127,3 +127,20 @@ func TestUnmarshalPeersMalformed(t *testing.T) {
 		})
 	}
 }
+
+func TestSetAnnounceParamsNumWant(t *testing.T) {
+	u, err := url.Parse("http://tracker.example/announce")
+	qt.Assert(t, qt.IsNil(err))
+	setAnnounceParams(u, &AnnounceRequest{NumWant: 50}, AnnounceOpt{})
+	qt.Check(t, qt.Equals(u.Query().Get("numwant"), "50"))
+
+	uZero, err := url.Parse("http://tracker.example/announce")
+	qt.Assert(t, qt.IsNil(err))
+	setAnnounceParams(uZero, &AnnounceRequest{NumWant: 0}, AnnounceOpt{})
+	qt.Check(t, qt.Equals(uZero.Query().Get("numwant"), "0"))
+
+	uNeg, err := url.Parse("http://tracker.example/announce")
+	qt.Assert(t, qt.IsNil(err))
+	setAnnounceParams(uNeg, &AnnounceRequest{NumWant: -1}, AnnounceOpt{})
+	qt.Check(t, qt.IsFalse(uNeg.Query().Has("numwant")))
+}

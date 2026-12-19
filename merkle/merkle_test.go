@@ -124,3 +124,10 @@ func referenceRootWithPadHash(hashes [][sha256.Size]byte, padHash [sha256.Size]b
 	}
 	return referenceRoot(hashes)
 }
+
+func TestCompactLayerToSliceHashesInvalidLength(t *testing.T) {
+	_, err := CompactLayerToSliceHashes("short")
+	if err == nil {
+		t.Fatal("expected error for non-multiple-of-32 compact layer")
+	}
+}

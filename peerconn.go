@@ -1972,7 +1972,7 @@ func (cn *PeerConn) expectingChunks() bool {
 			&cn.requestIndexes().Requests,
 			cn.t.pieceRequestIndexBegin(i),
 			cn.t.pieceRequestIndexBegin(i+1),
-		) == 0
+		) != 0
 		return !haveAllowedFastRequests
 	})
 	return haveAllowedFastRequests
