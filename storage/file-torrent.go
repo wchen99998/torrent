@@ -92,6 +92,12 @@ func (me *fileTorrentImpl) markFileReleased(fileIndex int) error {
 		f.mu.Unlock()
 		return me.validateReleasedBoundaryPieces(fileIndex, f)
 	}
+	if f.length() == 0 {
+		if fi, statErr := os.Stat(f.safeOsPath); statErr == nil && fi.Size() != 0 {
+			f.mu.Unlock()
+			return fmt.Errorf("refusing to remove non-empty file %q for zero-length torrent entry", f.safeOsPath)
+		}
+	}
 	// Close any cached writer handle before reading boundary pieces and unlinking, so
 	// no write descriptor stays attached to the inode (critical when the caller hardlinks
 	// the file before Release).
@@ -103,9 +109,11 @@ func (me *fileTorrentImpl) markFileReleased(fileIndex int) error {
 		f.mu.Unlock()
 		return fmt.Errorf("closing writer before releasing file: %w", closeErr)
 	}
-	if err := me.writeReleasedBoundaryPieces(fileIndex, f); err != nil {
-		f.mu.Unlock()
-		return err
+	if f.length() > 0 {
+		if err := me.writeReleasedBoundaryPieces(fileIndex, f); err != nil {
+			f.mu.Unlock()
+			return err
+		}
 	}
 	if err := me.writeReleasedFileMarker(f); err != nil {
 		f.mu.Unlock()
@@ -118,9 +126,11 @@ func (me *fileTorrentImpl) markFileReleased(fileIndex int) error {
 	}
 	f.released = true
 	f.mu.Unlock()
-	for pieceIndex := f.beginPieceIndex(); pieceIndex < f.endPieceIndex(); pieceIndex++ {
-		if err := me.setPieceCompletion(pieceIndex, g.Some(true)); err != nil {
-			return fmt.Errorf("setting released file piece %d complete: %w", pieceIndex, err)
+	if f.length() > 0 {
+		for pieceIndex := f.beginPieceIndex(); pieceIndex < f.endPieceIndex(); pieceIndex++ {
+			if err := me.setPieceCompletion(pieceIndex, g.Some(true)); err != nil {
+				return fmt.Errorf("setting released file piece %d complete: %w", pieceIndex, err)
+			}
 		}
 	}
 	return nil
@@ -138,6 +148,12 @@ func (me *fileTorrentImpl) markFileDiscarded(fileIndex int) error {
 		return nil
 	}
 	f.mu.Lock()
+	if f.length() == 0 {
+		if fi, statErr := os.Stat(f.safeOsPath); statErr == nil && fi.Size() != 0 {
+			f.mu.Unlock()
+			return fmt.Errorf("refusing to remove non-empty file %q for zero-length torrent entry", f.safeOsPath)
+		}
+	}
 	f.released = false
 	err := errors.Join(
 		me.removeFileStorage(f),
@@ -147,9 +163,11 @@ func (me *fileTorrentImpl) markFileDiscarded(fileIndex int) error {
 	if err != nil {
 		return fmt.Errorf("discarding file storage: %w", err)
 	}
-	for pieceIndex := f.beginPieceIndex(); pieceIndex < f.endPieceIndex(); pieceIndex++ {
-		if err := me.setPieceCompletion(pieceIndex, g.Some(false)); err != nil {
-			return fmt.Errorf("setting discarded file piece %d incomplete: %w", pieceIndex, err)
+	if f.length() > 0 {
+		for pieceIndex := f.beginPieceIndex(); pieceIndex < f.endPieceIndex(); pieceIndex++ {
+			if err := me.setPieceCompletion(pieceIndex, g.Some(false)); err != nil {
+				return fmt.Errorf("setting discarded file piece %d incomplete: %w", pieceIndex, err)
+			}
 		}
 	}
 	return nil

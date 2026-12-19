@@ -376,6 +376,7 @@ func filesWithSelection(
 	finished := make(map[int]struct{})
 	retained := make(map[int]struct{})
 	results := make(chan selectedFileResult, len(files))
+	ctxDone := ctx.Done()
 	var resultErr error
 	var stopErr error
 	for {
@@ -431,7 +432,8 @@ func filesWithSelection(
 			changed = nil
 		}
 		select {
-		case <-ctx.Done():
+		case <-ctxDone:
+			ctxDone = nil
 			if stopErr == nil {
 				stopErr = ctx.Err()
 			}

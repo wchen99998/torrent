@@ -176,3 +176,49 @@ func TestFileReleaseClosesCachedWriterPreservesHardlinkAndBoundary(t *testing.T)
 	qt.Assert(t, qt.IsTrue(errors.Is(err, os.ErrNotExist)))
 	qt.Assert(t, qt.IsFalse(p1.Completion().Complete))
 }
+
+func TestZeroLengthReleaseRefusesNonEmptyAndPreservesNeighborPieceCompletion(t *testing.T) {
+	baseDir := t.TempDir()
+	// PieceLength = 8. File 0 has 3 bytes (piece 0), File 1 is an unaligned 0-byte file at offset 3 (piece 0),
+	// File 2 has 5 bytes (piece 0).
+	info := &metainfo.Info{
+		Name:        "bundle",
+		PieceLength: 8,
+		Files: []metainfo.FileInfo{
+			{Path: []string{"a.bin"}, Length: 3},
+			{Path: []string{"empty.bin"}, Length: 0},
+			{Path: []string{"existing.bin"}, Length: 0},
+			{Path: []string{"b.bin"}, Length: 5},
+		},
+		Pieces: make([]byte, metainfo.HashSize),
+	}
+	ih := metainfo.Hash{9, 8, 7}
+	existingPath := filepath.Join(baseDir, "bundle", "existing.bin")
+	qt.Assert(t, qt.IsNil(os.MkdirAll(filepath.Dir(existingPath), 0o755)))
+	qt.Assert(t, qt.IsNil(os.WriteFile(existingPath, []byte("unrelated user data"), 0o644)))
+
+	cl := NewFileOpts(NewFileClientOpts{
+		ClientBaseDir:   baseDir,
+		PieceCompletion: NewMapPieceCompletion(),
+		UsePartFiles:    g.Some(false),
+		DisableMmap:     true,
+		KeepFileModes:   true,
+	})
+	defer cl.Close()
+	torImpl, err := cl.OpenTorrent(context.Background(), info, ih)
+	qt.Assert(t, qt.IsNil(err))
+	defer torImpl.Close()
+	tor := &Torrent{torImpl}
+
+	// 1. Releasing or discarding a 0-byte entry that points to a pre-existing non-empty file must fail
+	// and keep the pre-existing file untouched.
+	qt.Assert(t, qt.IsNotNil(tor.MarkFileReleased(2)))
+	qt.Assert(t, qt.IsNotNil(tor.MarkFileDiscarded(2)))
+	got, err := os.ReadFile(existingPath)
+	qt.Assert(t, qt.IsNil(err))
+	qt.Assert(t, qt.Equals(string(got), "unrelated user data"))
+
+	// 2. Releasing a genuine empty 0-byte file must NOT mark piece 0 complete (neighboring files are incomplete!).
+	qt.Assert(t, qt.IsNil(tor.MarkFileReleased(1)))
+	qt.Assert(t, qt.IsFalse(tor.Piece(info.Piece(0)).Completion().Complete))
+}
