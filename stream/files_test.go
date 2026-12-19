@@ -420,6 +420,95 @@ func TestFilesExplicitRetainKeepsFileIntact(t *testing.T) {
 	qt.Check(t, qt.Equals(tor.FileSnapshots()[0].Priority, torrent.PiecePriorityNone))
 }
 
+func TestFilesRequireExplicitReleaseErrorRetainsFile(t *testing.T) {
+	_, tor, baseDir := newCompletedTorrent(t)
+	handlerErr := errors.New("transient failure")
+	err := Files(context.Background(), tor, FilesOptions{
+		FileIndexes:            []int{0},
+		RequireExplicitRelease: true,
+	}, func(ctx context.Context, lease *FileLease) error {
+		return handlerErr
+	})
+	qt.Assert(t, qt.ErrorIs(err, handlerErr))
+	data, err := os.ReadFile(filepath.Join(baseDir, "payload", "a.bin"))
+	qt.Assert(t, qt.IsNil(err))
+	qt.Check(t, qt.Equals(string(data), "aa"))
+	_, err = os.Stat(filepath.Join(baseDir, "payload", "a.bin.released"))
+	qt.Check(t, qt.IsTrue(errors.Is(err, os.ErrNotExist)))
+}
+
+func TestFilesDynamicSelectionEmptySliceSelectsNoneAndRetainDoesNotLoop(t *testing.T) {
+	_, tor, _ := newCompletedTorrent(t)
+	// Non-nil empty slice must select NO files (not all files).
+	emptyController := NewFileSelectionController([]int{})
+	qt.Assert(t, qt.IsNotNil(emptyController.SelectedFileIndexes()))
+	qt.Assert(t, qt.HasLen(emptyController.SelectedFileIndexes(), 0))
+	emptyController.Close()
+	called := 0
+	err := Files(context.Background(), tor, FilesOptions{
+		Selection: emptyController,
+	}, func(context.Context, *FileLease) error {
+		called++
+		return nil
+	})
+	qt.Assert(t, qt.IsNil(err))
+	qt.Check(t, qt.Equals(called, 0))
+
+	// Retaining a file with nil error in dynamic selection must not tight-loop.
+	controller := NewFileSelectionController([]int{0})
+	calls := 0
+	done := make(chan error, 1)
+	go func() {
+		done <- Files(context.Background(), tor, FilesOptions{
+			Selection:              controller,
+			MaxActive:              1,
+			RequireExplicitRelease: true,
+		}, func(ctx context.Context, lease *FileLease) error {
+			calls++
+			if err := lease.Retain(); err != nil {
+				return err
+			}
+			controller.Close()
+			return nil
+		})
+	}()
+	qt.Assert(t, qt.IsNil(<-done))
+	qt.Check(t, qt.Equals(calls, 1))
+}
+
+type blockingCloseReader struct {
+	started chan struct{}
+	unblock chan struct{}
+}
+
+func (r blockingCloseReader) Read([]byte) (int, error) { return 0, io.EOF }
+func (r blockingCloseReader) Close() error {
+	close(r.started)
+	<-r.unblock
+	return nil
+}
+
+func TestWaitFinalizedReturnsOnCancelWhileFinalizeBlocked(t *testing.T) {
+	_, tor, _ := newCompletedTorrent(t)
+	lease := newLease(context.Background(), tor.Files()[0], 0)
+	br := blockingCloseReader{started: make(chan struct{}), unblock: make(chan struct{})}
+	lease.Reader = br
+
+	releaseDone := make(chan error, 1)
+	go func() {
+		releaseDone <- lease.Release(context.Background())
+	}()
+	<-br.started
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	err := lease.WaitFinalized(ctx)
+	qt.Assert(t, qt.ErrorIs(err, context.DeadlineExceeded))
+
+	close(br.unblock)
+	qt.Assert(t, qt.IsNil(<-releaseDone))
+}
+
 func TestFilesHandlerError(t *testing.T) {
 	_, tor, _ := newCompletedTorrent(t)
 	handlerErr := errors.New("handler error")

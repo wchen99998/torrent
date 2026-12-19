@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sync"
 
 	"github.com/anacrolix/torrent"
@@ -24,7 +25,19 @@ type FileLease struct {
 	released  bool
 	discarded bool
 	retained  bool
-	done      chan struct{}
+
+	doneMu sync.Mutex
+	done   chan struct{}
+}
+
+func (l *FileLease) doneChan() chan struct{} {
+	l.doneMu.Lock()
+	if l.done == nil {
+		l.done = make(chan struct{})
+	}
+	ch := l.done
+	l.doneMu.Unlock()
+	return ch
 }
 
 type limitedReadCloser struct {
@@ -61,10 +74,7 @@ func (l *FileLease) Retain() error {
 	}
 	l.finalized = true
 	l.retained = true
-	if l.done == nil {
-		l.done = make(chan struct{})
-	}
-	close(l.done)
+	close(l.doneChan())
 	return nil
 }
 
@@ -136,10 +146,7 @@ func (l *FileLease) finalize(ctx context.Context, discard bool) error {
 	l.finalized = true
 	l.released = !discard
 	l.discarded = discard
-	if l.done == nil {
-		l.done = make(chan struct{})
-	}
-	close(l.done)
+	close(l.doneChan())
 	return nil
 }
 
@@ -147,25 +154,24 @@ func (l *FileLease) waitFinalized(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	l.mu.Lock()
-	if l.finalized {
-		l.mu.Unlock()
+	done := l.doneChan()
+	select {
+	case <-done:
 		return nil
+	default:
 	}
-	if l.done == nil {
-		l.done = make(chan struct{})
-	}
-	done := l.done
-	l.mu.Unlock()
 	select {
 	case <-done:
 		return nil
 	case <-ctx.Done():
-		// Prefer a successful finalization that raced with cancellation.
-		if l.wasFinalized() {
+		// Prefer a successful finalization that raced with cancellation without
+		// acquiring l.mu (which may be held by slow storage I/O in Release/Discard).
+		select {
+		case <-done:
 			return nil
+		default:
+			return ctx.Err()
 		}
-		return ctx.Err()
 	}
 }
 
@@ -233,10 +239,7 @@ func (c *FileSelectionController) notifyLocked() {
 }
 
 func cloneFileIndexes(indexes []int) []int {
-	if indexes == nil {
-		return nil
-	}
-	return append([]int(nil), indexes...)
+	return slices.Clone(indexes)
 }
 
 type FilesOptions struct {
@@ -318,7 +321,13 @@ queue:
 			handlerErr := h(ctx, lease)
 			var finalizeErr error
 			if !lease.wasFinalized() {
-				if handlerErr != nil || !opts.RequireExplicitRelease {
+				if handlerErr != nil {
+					if opts.RequireExplicitRelease {
+						finalizeErr = lease.Retain()
+					} else {
+						finalizeErr = lease.Release(context.Background())
+					}
+				} else if !opts.RequireExplicitRelease {
 					finalizeErr = lease.Release(context.Background())
 				} else {
 					finalizeErr = lease.waitFinalized(ctx)
@@ -346,6 +355,7 @@ type selectedFileResult struct {
 	index     int
 	err       error
 	completed bool
+	retained  bool
 }
 
 func filesWithSelection(
@@ -364,6 +374,7 @@ func filesWithSelection(
 	}
 	active := make(map[int]selectedFileRun)
 	finished := make(map[int]struct{})
+	retained := make(map[int]struct{})
 	results := make(chan selectedFileResult, len(files))
 	var resultErr error
 	var stopErr error
@@ -374,6 +385,11 @@ func filesWithSelection(
 			stopErr = err
 		}
 		if stopErr == nil {
+			for index := range retained {
+				if _, ok := selected[index]; !ok {
+					delete(retained, index)
+				}
+			}
 			for index, run := range active {
 				if _, ok := selected[index]; !ok {
 					run.cancel()
@@ -388,6 +404,9 @@ func filesWithSelection(
 					continue
 				}
 				if _, ok := finished[index]; ok {
+					continue
+				}
+				if _, ok := retained[index]; ok {
 					continue
 				}
 				if _, ok := active[index]; ok {
@@ -424,6 +443,8 @@ func filesWithSelection(
 			delete(active, result.index)
 			if result.completed {
 				finished[result.index] = struct{}{}
+			} else if result.retained {
+				retained[result.index] = struct{}{}
 			}
 			if result.err != nil {
 				resultErr = errors.Join(resultErr, result.err)
@@ -459,7 +480,13 @@ func runSelectedFile(
 	handlerErr := h(handlerCtx, lease)
 	var finalizeErr error
 	if !lease.wasFinalized() {
-		if handlerErr != nil || !opts.RequireExplicitRelease {
+		if handlerErr != nil {
+			if opts.RequireExplicitRelease {
+				finalizeErr = lease.Retain()
+			} else {
+				finalizeErr = lease.Release(context.Background())
+			}
+		} else if !opts.RequireExplicitRelease {
 			finalizeErr = lease.Release(context.Background())
 		} else {
 			finalizeErr = lease.waitFinalized(handlerCtx)
@@ -467,10 +494,12 @@ func runSelectedFile(
 	}
 	f.SetPriority(torrent.PiecePriorityNone)
 	err := errors.Join(handlerErr, finalizeErr)
+	isRetained := lease.Retained()
 	results <- selectedFileResult{
 		index:     f.Index(),
 		err:       err,
-		completed: err == nil && !lease.Retained(),
+		completed: err == nil && !isRetained,
+		retained:  isRetained,
 	}
 }
 

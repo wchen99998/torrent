@@ -189,10 +189,10 @@ func (me *fileTorrentImpl) removeReleasedFileStorage(f file) error {
 }
 
 func (me *fileTorrentImpl) removeFileStorage(f file) (err error) {
-	err = errors.Join(
-		me.removeFilePath(f.safeOsPath),
-		me.removeFilePath(f.partFilePath()),
-	)
+	err = me.removeFilePath(f.safeOsPath)
+	if me.partFiles() {
+		err = errors.Join(err, me.removeFilePath(f.partFilePath()))
+	}
 	if err != nil {
 		return fmt.Errorf("removing released file storage: %w", err)
 	}
@@ -204,7 +204,7 @@ func (me *fileTorrentImpl) removeFilePath(path string) error {
 	if err == nil || errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
-	if errors.Is(err, fs.ErrPermission) {
+	if errors.Is(err, fs.ErrPermission) && !me.client.opts.modes().keep {
 		if chmodErr := os.Chmod(path, me.client.opts.modes().file); chmodErr != nil {
 			return fmt.Errorf("preparing %q for removal: %w", path, chmodErr)
 		}
