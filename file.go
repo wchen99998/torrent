@@ -1,6 +1,7 @@
 package torrent
 
 import (
+	"context"
 	"iter"
 
 	"github.com/RoaringBitmap/roaring/v2"
@@ -35,6 +36,91 @@ func (f *File) Torrent() *Torrent {
 // Index returns the file's zero-based index in Torrent.Files.
 func (f *File) Index() int {
 	return f.index
+}
+
+// Completed returns the number of bytes completed for this file.
+func (f *File) Completed() int64 {
+	return f.BytesCompleted()
+}
+
+// VerifiedBytesCompleted returns the number of bytes in this file that belong
+// to pieces known complete by storage. Unlike BytesCompleted, it excludes
+// dirty chunks that have not passed piece verification yet.
+func (f *File) VerifiedBytesCompleted() (n int64) {
+	f.t.rLockDomain()
+	n = f.verifiedBytesCompletedLocked()
+	f.t.rUnlockDomain()
+	return
+}
+
+// WaitComplete waits until the file is complete, the context is cancelled, or
+// the torrent is closed. It does not change file or piece priorities.
+func (f *File) WaitComplete(ctx context.Context) error {
+	return f.waitComplete(ctx, f.completeLocked)
+}
+
+// VerifiedComplete reports whether every piece containing data for the file is
+// known complete. It is stricter than Completed/WaitComplete, which can include
+// dirty chunks that have not been verified yet.
+func (f *File) VerifiedComplete() bool {
+	f.t.rLockDomain()
+	defer f.t.rUnlockDomain()
+	return f.verifiedCompleteLocked()
+}
+
+// WaitVerifiedComplete waits until every piece containing data for the file is
+// known complete, the context is cancelled, or the torrent is closed. It does
+// not change file or piece priorities.
+func (f *File) WaitVerifiedComplete(ctx context.Context) error {
+	return f.waitComplete(ctx, f.verifiedCompleteLocked)
+}
+
+func (f *File) waitComplete(ctx context.Context, complete func() bool) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			f.t.cl.lock()
+			f.t.cl.event.Broadcast()
+			f.t.cl.unlock()
+		case <-done:
+		}
+	}()
+	defer close(done)
+	f.t.cl.lock()
+	defer f.t.cl.unlock()
+	for {
+		if complete() {
+			return nil
+		}
+		if f.t.closed.IsSet() {
+			return errTorrentClosed
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		f.t.cl.event.Wait()
+	}
+}
+
+func (f *File) completeLocked() bool {
+	return f.bytesCompletedLocked() >= f.length
+}
+
+func (f *File) verifiedCompleteLocked() bool {
+	if f.length == 0 {
+		return true
+	}
+	for i := f.BeginPieceIndex(); i < f.EndPieceIndex(); i++ {
+		state := f.t.pieceState(i)
+		if !state.Ok || !state.Complete {
+			return false
+		}
+	}
+	return true
 }
 
 // CloseWriter closes any cached write handle for this file in storage without
@@ -137,6 +223,18 @@ func (f *File) BytesCompleted() (n int64) {
 
 func (f *File) bytesCompletedLocked() int64 {
 	return f.length - f.bytesLeft()
+}
+
+func (f *File) verifiedBytesCompletedLocked() int64 {
+	return f.length - fileBytesLeft(
+		int64(f.t.usualPieceSize()),
+		f.BeginPieceIndex(),
+		f.EndPieceIndex(),
+		f.offset,
+		f.length,
+		&f.t._completedPieces.Bitmap,
+		func(int) int64 { return 0 },
+	)
 }
 
 func fileBytesLeft(
