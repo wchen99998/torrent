@@ -157,6 +157,10 @@ type ClientConfig struct {
 	// sent scales with round-trip time, so on a LAN the cost of a steal is near zero and on a
 	// tunnelled path it is not.
 	StealRequestGrace time.Duration
+	// Don't record per-block hashes of incoming data for smart banning. Saves memory on
+	// low-memory hosts at the cost of not being able to attribute piece hash failures to
+	// specific peers. Piece data is still verified against the torrent piece hashes.
+	DisableSmartBanning bool
 
 	// User-provided Client peer ID. If not present, one is generated automatically.
 	PeerID string
