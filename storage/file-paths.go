@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,13 +14,41 @@ import (
 // Determines the filepath to be used for each file in a torrent.
 type FilePathMaker func(opts FilePathMakerOpts) string
 
+// FilePathMakerErr determines the filepath to be used for each file in a torrent and can return an
+// error. When set on NewFileClientOpts, it takes precedence over FilePathMaker.
+type FilePathMakerErr func(opts FilePathMakerOpts) (string, error)
+
 // Determines the directory for a given torrent within a storage client.
 type TorrentDirFilePathMaker func(baseDir string, info *metainfo.Info, infoHash metainfo.Hash) string
 
 // Info passed to a FilePathMaker.
 type FilePathMakerOpts struct {
-	Info *metainfo.Info
-	File *metainfo.FileInfo
+	Info        *metainfo.Info
+	InfoHash    metainfo.Hash
+	File        *metainfo.FileInfo
+	FileIndex   int
+	DefaultPath string
+}
+
+// FilePlan is the storage-backed file layout for one torrent file.
+type FilePlan struct {
+	Index               int
+	Path                string
+	DisplayPath         string
+	Length              int64
+	TorrentOffset       int64
+	BeginPieceIndex     int
+	EndPieceIndex       int
+	FileInfo            metainfo.FileInfo
+	DefaultPath         string
+	StorageRelativePath string
+	StoragePath         string
+}
+
+// FileLayoutPlan is the storage-backed file layout for a torrent.
+type FileLayoutPlan struct {
+	TorrentDir string
+	Files      []FilePlan
 }
 
 // defaultPathMaker just returns the storage client's base directory.
@@ -27,8 +56,106 @@ func defaultPathMaker(baseDir string, info *metainfo.Info, infoHash metainfo.Has
 	return baseDir
 }
 
+func defaultFilePath(info *metainfo.Info, file *metainfo.FileInfo) string {
+	var parts []string
+	if info.BestName() != metainfo.NoName {
+		parts = append(parts, info.BestName())
+	}
+	return filepath.Join(append(parts, file.BestPath()...)...)
+}
+
+func withFilePathDefaults(opts NewFileClientOpts) NewFileClientOpts {
+	if opts.TorrentDirMaker == nil {
+		opts.TorrentDirMaker = defaultPathMaker
+	}
+	if opts.FilePathMaker == nil {
+		opts.FilePathMaker = func(opts FilePathMakerOpts) string {
+			if opts.DefaultPath != "" {
+				return opts.DefaultPath
+			}
+			return defaultFilePath(opts.Info, opts.File)
+		}
+	}
+	return opts
+}
+
 func infoHashPathMaker(baseDir string, info *metainfo.Info, infoHash metainfo.Hash) string {
 	return filepath.Join(baseDir, infoHash.HexString())
+}
+
+// InfoHashPathMaker stores each torrent under a directory named by infohash.
+func InfoHashPathMaker(baseDir string, info *metainfo.Info, infoHash metainfo.Hash) string {
+	return infoHashPathMaker(baseDir, info, infoHash)
+}
+
+// PlanFiles applies file storage path configuration and safety checks to torrent file metadata
+// without opening or creating any storage files.
+func PlanFiles(opts NewFileClientOpts, info *metainfo.Info, infoHash metainfo.Hash) (FileLayoutPlan, error) {
+	if info == nil {
+		return FileLayoutPlan{}, errors.New("nil info")
+	}
+	opts = withFilePathDefaults(opts)
+	dir := opts.TorrentDirMaker(opts.ClientBaseDir, info, infoHash)
+	metainfoFileInfos := info.UpvertedFiles()
+	files := make([]FilePlan, 0, len(metainfoFileInfos))
+	filePaths := make([]string, len(metainfoFileInfos))
+	for i, fileInfo := range metainfoFileInfos {
+		defaultPath := defaultFilePath(info, &fileInfo)
+		makerOpts := FilePathMakerOpts{
+			Info:        info,
+			InfoHash:    infoHash,
+			File:        &fileInfo,
+			FileIndex:   i,
+			DefaultPath: defaultPath,
+		}
+		var madePath string
+		if opts.FilePathMakerErr != nil {
+			var err error
+			madePath, err = opts.FilePathMakerErr(makerOpts)
+			if err != nil {
+				return FileLayoutPlan{}, fmt.Errorf("file %v: making path: %w", i, err)
+			}
+		} else {
+			madePath = opts.FilePathMaker(makerOpts)
+		}
+		filePath := filepath.Join(dir, madePath)
+		if filepath.Clean(filePath) == filepath.Clean(dir) && !info.IsDir() {
+			// A single-file torrent with no usable name, such as "" or ".", would be stored at the
+			// torrent directory itself. Name the file after the infohash instead.
+			filePath = filepath.Join(dir, infoHash.HexString())
+			madePath = infoHash.HexString()
+		}
+		if !isSubFilepath(dir, filePath) {
+			return FileLayoutPlan{}, fmt.Errorf("file %v: path %q is not sub path of %q", i, filePath, dir)
+		}
+		if isPieceCompletionFilePath(opts.ClientBaseDir, filePath) {
+			return FileLayoutPlan{}, fmt.Errorf("file %v: path %q is reserved for piece completion", i, filePath)
+		}
+		filePaths[i] = filePath
+		fi := fileInfo
+		fi.Path = append([]string(nil), fi.Path...)
+		fi.PathUtf8 = append([]string(nil), fi.PathUtf8...)
+		files = append(files, FilePlan{
+			Index:               i,
+			Path:                strings.Join(append([]string{info.BestName()}, fileInfo.BestPath()...), "/"),
+			DisplayPath:         fileInfo.DisplayPath(info),
+			Length:              fileInfo.Length,
+			TorrentOffset:       fileInfo.TorrentOffset,
+			BeginPieceIndex:     fileInfo.BeginPieceIndex(info.PieceLength),
+			EndPieceIndex:       fileInfo.EndPieceIndex(info.PieceLength),
+			FileInfo:            fi,
+			DefaultPath:         defaultPath,
+			StorageRelativePath: madePath,
+			StoragePath:         filePath,
+		})
+	}
+	if err := checkTorrentFilePaths(dir, filePaths, metainfoFileInfos, opts.partFiles()); err != nil {
+		return FileLayoutPlan{}, err
+	}
+	return FileLayoutPlan{
+		TorrentDir: dir,
+		Files:      files,
+	}, nil
 }
 
 // Whether sub is base or a path under it, as spelled.

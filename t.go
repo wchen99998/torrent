@@ -237,6 +237,7 @@ func (t *Torrent) initFiles() {
 	info := t.info
 	var offset int64
 	t.files = new([]*File)
+	i := 0
 	for fi := range t.info.UpvertedFilesIter() {
 		path := strings.Join(append([]string{info.BestName()}, fi.BestPath()...), "/")
 		displayPath := fi.DisplayPath(info)
@@ -246,15 +247,17 @@ func (t *Torrent) initFiles() {
 			displayPath = path[len(path)-len(displayPath):]
 		}
 		*t.files = append(*t.files, &File{
-			t,
-			path,
-			offset,
-			fi.Length,
-			fi,
-			displayPath,
-			PiecePriorityNone,
-			fi.PiecesRoot,
+			t:           t,
+			index:       i,
+			path:        path,
+			offset:      offset,
+			length:      fi.Length,
+			fi:          fi,
+			displayPath: displayPath,
+			prio:        PiecePriorityNone,
+			piecesRoot:  fi.PiecesRoot,
 		})
+		i++
 		offset += fi.Length
 		if info.FilesArePieceAligned() {
 			offset = (offset + info.PieceLength - 1) / info.PieceLength * info.PieceLength

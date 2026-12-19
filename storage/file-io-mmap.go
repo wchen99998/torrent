@@ -68,6 +68,13 @@ func (me *mmapFileIo) closeWriters() (closedPaths []string, remaining int, err e
 	return nil, 0, nil
 }
 
+func (me *mmapFileIo) closeWriter(name string) error {
+	me.mu.Lock()
+	defer me.mu.Unlock()
+	me.closeName(name)
+	return nil
+}
+
 func (me *mmapFileIo) closedErr() error {
 	if me.closed {
 		return fs.ErrClosed
@@ -81,6 +88,13 @@ func (me *mmapFileIo) rename(from, to string) (err error) {
 	me.closeName(from)
 	me.closeName(to)
 	return renameNoReplace(from, to)
+}
+
+func (me *mmapFileIo) remove(name string) error {
+	me.mu.Lock()
+	defer me.mu.Unlock()
+	me.closeName(name)
+	return os.Remove(name)
 }
 
 func (me *mmapFileIo) closeName(name string) {

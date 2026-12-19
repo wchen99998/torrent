@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"path/filepath"
 
 	g "github.com/anacrolix/generics"
 
@@ -24,9 +23,10 @@ func NewFile(baseDir string) ClientImplCloser {
 
 type NewFileClientOpts struct {
 	// The base directory for all downloads.
-	ClientBaseDir   string
-	FilePathMaker   FilePathMaker
-	TorrentDirMaker TorrentDirFilePathMaker
+	ClientBaseDir    string
+	FilePathMaker    FilePathMaker
+	FilePathMakerErr FilePathMakerErr
+	TorrentDirMaker  TorrentDirFilePathMaker
 	// If part files are enabled, this will default to inferring completion from file names at
 	// startup, and keep the rest in memory.
 	PieceCompletion PieceCompletion
@@ -81,18 +81,7 @@ func (me NewFileClientOpts) fileIo() (io fileIo) {
 
 // NewFileOpts creates a new ClientImplCloser that stores files using the OS native filesystem.
 func NewFileOpts(opts NewFileClientOpts) ClientImplCloser {
-	if opts.TorrentDirMaker == nil {
-		opts.TorrentDirMaker = defaultPathMaker
-	}
-	if opts.FilePathMaker == nil {
-		opts.FilePathMaker = func(opts FilePathMakerOpts) string {
-			var parts []string
-			if opts.Info.BestName() != metainfo.NoName {
-				parts = append(parts, opts.Info.BestName())
-			}
-			return filepath.Join(append(parts, opts.File.BestPath()...)...)
-		}
-	}
+	opts = withFilePathDefaults(opts)
 	if opts.PieceCompletion == nil {
 		if opts.partFiles() {
 			opts.PieceCompletion = NewMapPieceCompletion()
@@ -115,35 +104,19 @@ func (fs *fileClientImpl) OpenTorrent(
 	info *metainfo.Info,
 	infoHash metainfo.Hash,
 ) (_ TorrentImpl, err error) {
-	dir := fs.opts.TorrentDirMaker(fs.opts.ClientBaseDir, info, infoHash)
-	fs.opts.Logger.DebugContext(ctx, "opened file torrent storage", slog.String("dir", dir))
-	metainfoFileInfos := info.UpvertedFiles()
-	files := make([]fileExtra, len(metainfoFileInfos))
-	filePaths := make([]string, len(metainfoFileInfos))
-	for i, fileInfo := range metainfoFileInfos {
-		filePath := filepath.Join(dir, fs.opts.FilePathMaker(FilePathMakerOpts{
-			Info: info,
-			File: &fileInfo,
-		}))
-		if filepath.Clean(filePath) == filepath.Clean(dir) && !info.IsDir() {
-			// A single-file torrent with no usable name, such as "" or ".", would be stored at the
-			// torrent directory itself. Name the file after the infohash instead.
-			filePath = filepath.Join(dir, infoHash.HexString())
-		}
-		if !isSubFilepath(dir, filePath) {
-			err = fmt.Errorf("file %v: path %q is not sub path of %q", i, filePath, dir)
-			return
-		}
-		if isPieceCompletionFilePath(fs.opts.ClientBaseDir, filePath) {
-			err = fmt.Errorf("file %v: path %q is reserved for piece completion", i, filePath)
-			return
-		}
-		files[i].safeOsPath = filePath
-		filePaths[i] = filePath
-	}
-	err = checkTorrentFilePaths(dir, filePaths, metainfoFileInfos, fs.opts.partFiles())
+	plan, err := PlanFiles(fs.opts, info, infoHash)
 	if err != nil {
-		return
+		return TorrentImpl{}, err
+	}
+	dir := plan.TorrentDir
+	fs.opts.Logger.DebugContext(ctx, "opened file torrent storage", slog.String("dir", dir))
+	files := make([]fileExtra, len(plan.Files))
+	filePaths := make([]string, len(plan.Files))
+	metainfoFileInfos := make([]metainfo.FileInfo, len(plan.Files))
+	for i, filePlan := range plan.Files {
+		files[i].safeOsPath = filePlan.StoragePath
+		filePaths[i] = filePlan.StoragePath
+		metainfoFileInfos[i] = filePlan.FileInfo
 	}
 	err = checkTorrentFilesDistinct(filePaths, metainfoFileInfos, fs.opts.partFiles())
 	if err != nil {
@@ -156,7 +129,7 @@ func (fs *fileClientImpl) OpenTorrent(
 		}
 	}
 	for i, fileInfo := range metainfoFileInfos {
-		if fileInfo.Length == 0 {
+		if fileInfo.Length == 0 && !isPaddingFile(&fileInfo) {
 			err = createNativeZeroLengthFile(files[i].safeOsPath, fs.opts.modes())
 			if err != nil {
 				err = fmt.Errorf("creating zero length file: %w", err)
@@ -174,6 +147,7 @@ func (fs *fileClientImpl) OpenTorrent(
 		nil,
 		fs,
 	}
+	t.loadReleasedFileMarkers()
 	if checkpointer, ok := fs.opts.PieceCompletion.(PieceCompletionCheckpointer); ok {
 		t.checkpoint = newTorrentCheckpointBuffer(t, checkpointer)
 	}
@@ -185,8 +159,12 @@ func (fs *fileClientImpl) OpenTorrent(
 		}
 	}
 	return TorrentImpl{
-		Piece:        t.Piece,
-		Close:        t.Close,
-		CloseWriters: t.CloseWriters,
+		Piece:             t.Piece,
+		Close:             t.Close,
+		CloseWriters:      t.CloseWriters,
+		MarkFileReleased:  t.markFileReleased,
+		MarkFileDiscarded: t.markFileDiscarded,
+		FileState:         t.fileState,
+		CloseFileWriter:   t.closeFileWriter,
 	}, nil
 }

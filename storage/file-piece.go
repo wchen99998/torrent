@@ -149,6 +149,10 @@ func (me *filePieceImpl) checkCompleteFileSizes() (c Completion) {
 	for i, extent := range me.fileExtents() {
 		file := me.t.file(i)
 		file.mu.RLock()
+		if file.released {
+			file.mu.RUnlock()
+			continue
+		}
 		s, err := os.Stat(file.safeOsPath)
 		if me.partFiles() && errors.Is(err, fs.ErrNotExist) {
 			// Can we use shared files for this? Is it faster?
@@ -237,6 +241,9 @@ func (me *filePieceImpl) trimTooLarge() error {
 func (me *filePieceImpl) trimFileTooLarge(file file, extent segments.Extent) error {
 	file.mu.Lock()
 	defer file.mu.Unlock()
+	if file.released {
+		return nil
+	}
 	path := me.t.pathForWrite(&file)
 	s, err := os.Stat(path)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -287,6 +294,12 @@ func (me *filePieceImpl) MarkComplete() (err error) {
 	for f := range me.pieceFiles() {
 		// Checking the file is complete costs a completion lookup per piece in it. Skip that when
 		// there's no part file to promote, such as when rechecking data that's already complete.
+		f.mu.RLock()
+		released := f.released
+		f.mu.RUnlock()
+		if released {
+			continue
+		}
 		if !me.mightPromotePartFile(f) {
 			continue
 		}
@@ -501,6 +514,12 @@ func (me *filePieceImpl) writeFileTo(w io.Writer, fileIndex int, extent segments
 		return zeroio.WriteZeroes(w, extent.Length)
 	}
 	file := me.t.file(fileIndex)
+	file.mu.RLock()
+	released := file.released
+	file.mu.RUnlock()
+	if released {
+		return me.writeReleasedFileTo(w, file, extent)
+	}
 	// Do we want io.WriterTo here, or are we happy to let that be type asserted in io.CopyN?
 	var f fileReader
 	f, err = me.t.openFile(file)
@@ -539,6 +558,21 @@ func (me *filePieceImpl) writeFileTo(w io.Writer, fileIndex int, extent segments
 	n1, err := f.writeToN(w, extentRemaining)
 	packageExpvarMap.Add("bytesReadNotSkipped", n1)
 	written += n1
+	return
+}
+
+func (me *filePieceImpl) writeReleasedFileTo(w io.Writer, file file, extent segments.Extent) (written int64, err error) {
+	f, err := os.Open(file.releasedPiecePath(me.p.Index()))
+	if errors.Is(err, fs.ErrNotExist) {
+		err = ErrFileReleased
+		return
+	}
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	written, err = io.CopyN(w, f, extent.Length)
+	packageExpvarMap.Add("bytesReadReleased", written)
 	return
 }
 

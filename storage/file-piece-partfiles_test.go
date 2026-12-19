@@ -45,6 +45,14 @@ func (me *trackingFileIo) closeWriters() (closedPaths []string, remaining int, e
 	return nil, 0, nil
 }
 
+func (me *trackingFileIo) closeWriter(string) error {
+	return nil
+}
+
+func (me *trackingFileIo) remove(string) error {
+	return nil
+}
+
 func TestPromotePartFileSkipsPartPathWhenDisabled(t *testing.T) {
 	ioImpl := &trackingFileIo{}
 	torrent := &fileTorrentImpl{

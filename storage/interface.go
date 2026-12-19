@@ -2,12 +2,15 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"io"
 
 	g "github.com/anacrolix/generics"
 
 	"github.com/anacrolix/torrent/metainfo"
 )
+
+var ErrFileReleased = errors.New("torrent file storage was released")
 
 type ClientImplCloser interface {
 	ClientImpl
@@ -23,6 +26,10 @@ type ClientImpl interface {
 // as a key into piece request order. The capped bool also needs to be true to be truly capped
 // though.
 type TorrentCapacity *func() (cap int64, capped bool)
+
+type FileState struct {
+	Released bool
+}
 
 // Data storage bound to a torrent.
 type TorrentImpl struct {
@@ -40,6 +47,20 @@ type TorrentImpl struct {
 
 	NewReader      func() TorrentReader
 	NewPieceReader func(p Piece) PieceReader
+
+	// MarkFileReleased releases storage for the file at this torrent file
+	// index. File storage uses this to preserve piece completion for
+	// handed-off files.
+	MarkFileReleased func(fileIndex int) error
+	// MarkFileDiscarded releases storage for the file at this torrent file
+	// index and marks affected pieces incomplete.
+	MarkFileDiscarded func(fileIndex int) error
+	// FileState returns storage lifecycle state for the file at this torrent
+	// file index.
+	FileState func(fileIndex int) (FileState, error)
+	// CloseFileWriter closes any cached write handle for the file at this
+	// torrent file index without modifying or removing the file.
+	CloseFileWriter func(fileIndex int) error
 }
 
 // Interacts with torrent piece data. Optional interfaces to implement include://

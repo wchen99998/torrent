@@ -2,6 +2,7 @@ package storage
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -95,6 +96,8 @@ type fileExtra struct {
 	mu sync.RWMutex
 	// The safe, OS-local file path.
 	safeOsPath string
+	// The file was completed and intentionally removed from storage by the caller.
+	released bool
 	// Utility value to help the race detector find issues for us.
 	race byte
 	// A piece of the file that was incomplete when last checked. See allFilePiecesComplete.
@@ -106,4 +109,12 @@ const partFileSuffix = ".part"
 
 func (f *fileExtra) partFilePath() string {
 	return f.safeOsPath + partFileSuffix
+}
+
+func (f *fileExtra) releasedFilePath() string {
+	return f.safeOsPath + ".released"
+}
+
+func (f *fileExtra) releasedPiecePath(pieceIndex int) string {
+	return fmt.Sprintf("%s.released.%d", f.safeOsPath, pieceIndex)
 }

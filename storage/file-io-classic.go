@@ -39,6 +39,15 @@ func (me *classicFileIo) closeWriters() (closedPaths []string, remaining int, er
 	return me.closeWritersLocked()
 }
 
+func (me *classicFileIo) closeWriter(name string) error {
+	me.mu.Lock()
+	defer me.mu.Unlock()
+	if err := me.closedErr(); err != nil {
+		return err
+	}
+	return me.closeWriterLocked(name)
+}
+
 func (me *classicFileIo) rename(from, to string) error {
 	me.mu.Lock()
 	defer me.mu.Unlock()
@@ -52,6 +61,20 @@ func (me *classicFileIo) rename(from, to string) error {
 		return errors.Join(err, renameErr)
 	}
 	return errors.Join(err, me.closeWriterLocked(to))
+}
+
+func (me *classicFileIo) remove(name string) error {
+	me.mu.Lock()
+	defer me.mu.Unlock()
+	if err := me.closedErr(); err != nil {
+		return err
+	}
+	closeErr := me.closeWriterLocked(name)
+	rmErr := os.Remove(name)
+	if errors.Is(rmErr, fs.ErrNotExist) && closeErr != nil {
+		return closeErr
+	}
+	return errors.Join(closeErr, rmErr)
 }
 
 func (me *classicFileIo) flush(name string, offset, nbytes int64) error {

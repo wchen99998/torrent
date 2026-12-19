@@ -42,6 +42,34 @@ func (t *Torrent) CloseWriters() error {
 	return t.TorrentImpl.CloseWriters()
 }
 
+func (t *Torrent) MarkFileReleased(fileIndex int) error {
+	if t.TorrentImpl.MarkFileReleased == nil {
+		return fmt.Errorf("storage does not support released files")
+	}
+	return t.TorrentImpl.MarkFileReleased(fileIndex)
+}
+
+func (t *Torrent) MarkFileDiscarded(fileIndex int) error {
+	if t.TorrentImpl.MarkFileDiscarded == nil {
+		return fmt.Errorf("storage does not support discarded files")
+	}
+	return t.TorrentImpl.MarkFileDiscarded(fileIndex)
+}
+
+func (t *Torrent) FileState(fileIndex int) (FileState, error) {
+	if t.TorrentImpl.FileState == nil {
+		return FileState{}, fmt.Errorf("storage does not support file state")
+	}
+	return t.TorrentImpl.FileState(fileIndex)
+}
+
+func (t *Torrent) CloseFileWriter(fileIndex int) error {
+	if t.TorrentImpl.CloseFileWriter == nil {
+		return nil
+	}
+	return t.TorrentImpl.CloseFileWriter(fileIndex)
+}
+
 // Deprecated. Use PieceWithHash, as this doesn't work with pure v2 torrents.
 func (t *Torrent) Piece(p metainfo.Piece) Piece {
 	return t.PieceWithHash(p, g.Some(p.V1Hash().Unwrap().Bytes()))

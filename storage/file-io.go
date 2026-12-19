@@ -24,6 +24,7 @@ var defaultFileIo = func() fileIo {
 type fileIo interface {
 	Close() error
 	closeWriters() (closedPaths []string, remaining int, err error)
+	closeWriter(name string) error
 
 	openForSharedRead(name string) (sharableReader, error)
 	openForRead(name string) (fileReader, error)
@@ -31,6 +32,7 @@ type fileIo interface {
 	flush(name string, offset, nbytes int64) error
 	// Renames from to to. Fails with an error matching fs.ErrExist if to already exists.
 	rename(from, to string) error
+	remove(name string) error
 }
 
 type sharableReader interface {

@@ -50,6 +50,14 @@ func (me *checkpointCountingFileIo) closeWriters() (closedPaths []string, remain
 	return nil, 0, nil
 }
 
+func (me *checkpointCountingFileIo) closeWriter(string) error {
+	return nil
+}
+
+func (me *checkpointCountingFileIo) remove(string) error {
+	return nil
+}
+
 func TestBufferedCheckpointDefersFileFlushUntilTorrentClose(t *testing.T) {
 	info := &metainfo.Info{
 		Files:       []metainfo.FileInfo{{Path: []string{"a.bin"}, Length: 1}},

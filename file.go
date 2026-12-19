@@ -7,12 +7,14 @@ import (
 	g "github.com/anacrolix/generics"
 
 	"github.com/anacrolix/torrent/metainfo"
+	"github.com/anacrolix/torrent/storage"
 	infohash_v2 "github.com/anacrolix/torrent/types/infohash-v2"
 )
 
 // Provides access to regions of torrent data that correspond to its files.
 type File struct {
 	t           *Torrent
+	index       int
 	path        string
 	offset      int64
 	length      int64
@@ -28,6 +30,80 @@ func (f *File) String() string {
 
 func (f *File) Torrent() *Torrent {
 	return f.t
+}
+
+// Index returns the file's zero-based index in Torrent.Files.
+func (f *File) Index() int {
+	return f.index
+}
+
+// CloseWriter closes any cached write handle for this file in storage without
+// modifying or removing the file on disk.
+func (f *File) CloseWriter() error {
+	f.t.storageLock.RLock()
+	st := f.t.storage
+	f.t.storageLock.RUnlock()
+	if st == nil {
+		return errTorrentClosed
+	}
+	return st.CloseFileWriter(f.index)
+}
+
+// ReleaseStorage releases storage for a file that has been completed and handed
+// off to the caller.
+func (f *File) ReleaseStorage() error {
+	f.t.storageLock.RLock()
+	st := f.t.storage
+	f.t.storageLock.RUnlock()
+	if st == nil {
+		return errTorrentClosed
+	}
+	if err := st.MarkFileReleased(f.index); err != nil {
+		return err
+	}
+	for p := range f.Pieces() {
+		p.UpdateCompletion()
+	}
+	return nil
+}
+
+// DiscardStorage releases storage for a file without preserving completion.
+// Affected pieces are marked incomplete so future reads can request them again.
+func (f *File) DiscardStorage() error {
+	f.t.storageLock.RLock()
+	st := f.t.storage
+	f.t.storageLock.RUnlock()
+	if st == nil {
+		return errTorrentClosed
+	}
+	if err := st.MarkFileDiscarded(f.index); err != nil {
+		return err
+	}
+	f.t.cl.lock()
+	for i := range f.PieceIndices() {
+		f.t.pendAllChunkSpecs(i)
+		f.t.updatePieceCompletion(i)
+	}
+	f.t.cl.unlock()
+	return nil
+}
+
+// StorageState returns lifecycle state reported by the torrent storage backend.
+func (f *File) StorageState() (storage.FileState, error) {
+	f.t.storageLock.RLock()
+	st := f.t.storage
+	f.t.storageLock.RUnlock()
+	if st == nil {
+		return storage.FileState{}, errTorrentClosed
+	}
+	return st.FileState(f.index)
+}
+
+// Released reports whether storage for this file has been finalized and
+// intentionally removed while preserving completion.
+func (f *File) Released() bool {
+	state, err := f.StorageState()
+	return err == nil && state.Released
 }
 
 // Data for this file begins this many bytes into the Torrent.
