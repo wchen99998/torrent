@@ -135,6 +135,7 @@ func PlanFiles(opts NewFileClientOpts, info *metainfo.Info, infoHash metainfo.Ha
 		fi := fileInfo
 		fi.Path = append([]string(nil), fi.Path...)
 		fi.PathUtf8 = append([]string(nil), fi.PathUtf8...)
+		fi.SymlinkPath = append([]string(nil), fi.SymlinkPath...)
 		files = append(files, FilePlan{
 			Index:               i,
 			Path:                strings.Join(append([]string{info.BestName()}, fileInfo.BestPath()...), "/"),

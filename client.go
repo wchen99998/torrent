@@ -122,6 +122,7 @@ type Client struct {
 	clientHolepunchAddrSets
 
 	defaultLocalLtepProtocolMap LocalLtepProtocolMap
+	noPexLocalLtepProtocolMap   LocalLtepProtocolMap
 
 	upnpMappings []*upnpMapping
 
@@ -370,6 +371,7 @@ func (cl *Client) init(cfg *ClientConfig) {
 	cfg.MetainfoSourcesClient = cmp.Or(cfg.MetainfoSourcesClient, cl.httpClient)
 	cfg.WebseedHttpClient = cmp.Or(cfg.WebseedHttpClient, cl.httpClient)
 	cl.defaultLocalLtepProtocolMap = makeBuiltinLtepProtocols(!cfg.DisablePEX)
+	cl.noPexLocalLtepProtocolMap = makeBuiltinLtepProtocols(false)
 	g.MakeMap(&cl.numWebSeedRequests)
 
 	go cl.acceptLimitClearer()

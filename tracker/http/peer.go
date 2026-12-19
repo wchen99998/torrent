@@ -35,8 +35,9 @@ func (p Peer) String() string {
 // fmt.Errorf to avoid allocating a new error string on every malformed entry,
 // since a hostile tracker could send many of them in a single response.
 var (
-	errPeerDictMissingIP   = errors.New("peer dict: missing or invalid \"ip\"")
-	errPeerDictMissingPort = errors.New("peer dict: missing or invalid \"port\"")
+	errPeerDictMissingIP    = errors.New("peer dict: missing or invalid \"ip\"")
+	errPeerDictMissingPort  = errors.New("peer dict: missing or invalid \"port\"")
+	errPeerDictPortOutRange = errors.New("peer dict: \"port\" out of range")
 )
 
 // Set from the non-compact form in BEP 3. Returns an error if required fields
@@ -59,6 +60,9 @@ func (p *Peer) FromDictInterface(d map[string]interface{}) error {
 	portVal, ok := d["port"].(int64)
 	if !ok {
 		return errPeerDictMissingPort
+	}
+	if portVal < 0 || portVal > 0xffff {
+		return errPeerDictPortOutRange
 	}
 	p.Port = int(portVal)
 	return nil

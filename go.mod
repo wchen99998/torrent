@@ -8,17 +8,17 @@ require (
 	github.com/anacrolix/bargle/v2 v2.0.1-0.20260901022258-5ab11f1290c9
 	github.com/anacrolix/btree v0.1.1
 	github.com/anacrolix/chansync v0.8.0
-	github.com/anacrolix/dht/v2 v2.23.1-0.20260525063928-ec3a9bd99456
-	github.com/anacrolix/envpprof v1.4.0
+	github.com/anacrolix/dht/v2 v2.25.0
+	github.com/anacrolix/envpprof v1.6.0
 	github.com/anacrolix/generics v0.3.0
 	github.com/anacrolix/go-utp v0.0.0-20260908033909-9f1664acf866
-	github.com/anacrolix/gostdapp v0.2.1-0.20251125125325-fbac3f25c013
+	github.com/anacrolix/gostdapp v0.3.0
 	github.com/anacrolix/log v0.17.1-0.20251118025802-918f1157b7bb
 	github.com/anacrolix/missinggo/v2 v2.13.0
 	github.com/anacrolix/multiless v0.5.0
 	github.com/anacrolix/possum/go v0.5.0
 	github.com/anacrolix/squirrel v0.6.4
-	github.com/anacrolix/sync v0.5.5-0.20251119100342-d78dd1f686f1
+	github.com/anacrolix/sync v0.6.0
 	github.com/anacrolix/tagflag v1.4.0
 	github.com/anacrolix/upnp v0.1.4
 	github.com/bahlo/generic-list-go v0.2.0
@@ -50,7 +50,7 @@ require (
 	golang.org/x/net v0.60.0
 	golang.org/x/sync v0.23.0
 	golang.org/x/sys v0.48.0
-	golang.org/x/time v0.14.0
+	golang.org/x/time v0.16.0
 )
 
 require (
@@ -64,17 +64,19 @@ require (
 	github.com/anacrolix/missinggo/perf v1.0.0 // indirect
 	github.com/anacrolix/mmsg v1.0.1 // indirect
 	github.com/anacrolix/stm v0.5.0 // indirect
-	github.com/benbjohnson/immutable v0.4.1-0.20221220213129-8932b999621d // indirect
+	github.com/benbjohnson/immutable v0.4.3 // indirect
 	github.com/beorn7/perks v1.0.1 // indirect
 	github.com/bits-and-blooms/bitset v1.24.2 // indirect
 	github.com/cenkalti/backoff/v5 v5.0.3 // indirect
 	github.com/ebitengine/purego v0.9.1 // indirect
+	github.com/felixge/fgprof v0.9.5 // indirect
 	github.com/frankban/quicktest v1.14.6 // indirect
 	github.com/go-llsqlite/crawshaw v0.5.6-0.20250312230104-194977a03421 // indirect
 	github.com/go-logr/logr v1.4.4 // indirect
 	github.com/go-logr/stdr v1.2.2 // indirect
 	github.com/go-ole/go-ole v1.3.0 // indirect
 	github.com/golang/protobuf v1.5.4 // indirect
+	github.com/google/pprof v0.0.0-20240227163752-401108e1b7e7 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/grpc-ecosystem/grpc-gateway/v2 v2.27.3 // indirect
 	github.com/honeycombio/honeycomb-opentelemetry-go v0.11.0 // indirect
@@ -111,7 +113,7 @@ require (
 	github.com/prometheus/procfs v0.7.3 // indirect
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
 	github.com/rogpeppe/go-internal v1.14.1 // indirect
-	github.com/rs/dnscache v0.0.0-20211102005908-e0241e321417 // indirect
+	github.com/rs/dnscache v0.0.0-20230804202142-fc85eb664529 // indirect
 	github.com/ryszard/goskiplist v0.0.0-20150312221310-2dfbae5fcf46 // indirect
 	github.com/sethvargo/go-envconfig v1.3.0 // indirect
 	github.com/shirou/gopsutil/v4 v4.25.10 // indirect

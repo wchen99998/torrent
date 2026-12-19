@@ -138,3 +138,36 @@ func TestConsumerAPIsEndToEnd(t *testing.T) {
 	qt.Assert(t, qt.IsNil(err))
 	qt.Assert(t, qt.DeepEquals(gotBeta, beta))
 }
+
+func TestBEP27PrivateTorrentLtepAndAdmissionGuards(t *testing.T) {
+	cl := newLoopbackTestClient(t, t.TempDir(), false)
+	priv := true
+	info := metainfo.Info{
+		Name:        "priv.bin",
+		Length:      4,
+		PieceLength: 4,
+		Pieces:      make([]byte, metainfo.HashSize),
+		Private:     &priv,
+	}
+	infoBytes, err := bencode.Marshal(info)
+	qt.Assert(t, qt.IsNil(err))
+	mi := &metainfo.MetaInfo{InfoBytes: infoBytes}
+	tor, err := cl.AddTorrent(mi)
+	qt.Assert(t, qt.IsNil(err))
+	qt.Assert(t, qt.IsTrue(tor.Private()))
+	qt.Assert(t, qt.IsFalse(tor.peerExchangeEnabled()))
+
+	// addBuiltinLtepProtocols(false) must not advertise ut_pex.
+	pc := &PeerConn{t: tor}
+	pc.addBuiltinLtepProtocols(tor.peerExchangeEnabled())
+	_, hasPex := pc.LocalLtepProtocolMap.toSupportedExtensionDict()["ut_pex"]
+	qt.Assert(t, qt.IsFalse(hasPex))
+
+	// Lock-held addPeer must reject LPD/DHT/PEX peers on private torrents.
+	cl.lock()
+	for _, src := range []PeerSource{PeerSourceLPD, PeerSourcePex, PeerSourceDhtGetPeers, PeerSourceDhtAnnouncePeer} {
+		added := tor.addPeer(PeerInfo{Addr: StringAddr("127.0.0.1:6881"), Source: src})
+		qt.Check(t, qt.IsFalse(added))
+	}
+	cl.unlock()
+}

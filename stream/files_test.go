@@ -389,6 +389,35 @@ func TestFilesExplicitDiscard(t *testing.T) {
 	qt.Check(t, qt.IsTrue(discarded.Finalized()))
 	qt.Check(t, qt.IsFalse(discarded.Released()))
 	qt.Check(t, qt.IsTrue(discarded.Discarded()))
+	qt.Check(t, qt.IsFalse(discarded.Retained()))
+}
+
+func TestFilesExplicitRetainKeepsFileIntact(t *testing.T) {
+	_, tor, baseDir := newCompletedTorrent(t)
+	var retained *FileLease
+	handlerErr := errors.New("shutdown canceled")
+	err := Files(context.Background(), tor, FilesOptions{FileIndexes: []int{0}}, func(ctx context.Context, lease *FileLease) error {
+		retained = lease
+		if err := lease.Retain(); err != nil {
+			return err
+		}
+		return handlerErr
+	})
+	qt.Assert(t, qt.ErrorIs(err, handlerErr))
+	qt.Check(t, qt.IsTrue(retained.Finalized()))
+	qt.Check(t, qt.IsTrue(retained.Retained()))
+	qt.Check(t, qt.IsFalse(retained.Released()))
+	qt.Check(t, qt.IsFalse(retained.Discarded()))
+	qt.Check(t, qt.IsNil(retained.WaitFinalized(context.Background())))
+
+	// File stays intact on disk with no .released marker, and piece stays complete.
+	data, err := os.ReadFile(filepath.Join(baseDir, "payload", "a.bin"))
+	qt.Assert(t, qt.IsNil(err))
+	qt.Check(t, qt.Equals(string(data), "aa"))
+	_, err = os.Stat(filepath.Join(baseDir, "payload", "a.bin.released"))
+	qt.Check(t, qt.IsTrue(errors.Is(err, os.ErrNotExist)))
+	qt.Check(t, qt.Equals(tor.Files()[0].Completed(), int64(2)))
+	qt.Check(t, qt.Equals(tor.FileSnapshots()[0].Priority, torrent.PiecePriorityNone))
 }
 
 func TestFilesHandlerError(t *testing.T) {

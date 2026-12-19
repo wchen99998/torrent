@@ -44,13 +44,15 @@ func (t *Torrent) peerExchangeEnabled() bool {
 	return !t.cl.config.DisablePEX && !t.Private()
 }
 
-// WaitInfo waits for the torrent info dictionary to become available.
+// WaitInfo waits for the torrent info dictionary and file list to become available.
 func (t *Torrent) WaitInfo(ctx context.Context) (*metainfo.Info, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if info := t.Info(); info != nil {
-		return info, nil
+	select {
+	case <-t.gotMetainfoC:
+		return t.Info(), nil
+	default:
 	}
 	select {
 	case <-t.gotMetainfoC:

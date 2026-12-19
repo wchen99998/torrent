@@ -118,6 +118,12 @@ func TestUnmarshalPeersMalformed(t *testing.T) {
 			input:     "d5:peersld2:ip9:not-an-ip4:porti6881eeee",
 			wantCount: 0,
 		},
+		{
+			// Port out of uint16 range must be rejected rather than truncated.
+			name:      "PortOutOfRange",
+			input:     "d5:peersld2:ip7:1.2.3.44:porti65537eed2:ip7:1.2.3.54:porti-1eeee",
+			wantCount: 0,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -405,6 +405,13 @@ func (t *Torrent) addPeer(p PeerInfo) (added bool) {
 	if t.closed.IsSet() {
 		return false
 	}
+	// BEP 27: final lock-held admission guard against late LPD/DHT/PEX peers for private torrents.
+	if t.Private() {
+		switch p.Source {
+		case PeerSourceLPD, PeerSourcePex, PeerSourceDhtGetPeers, PeerSourceDhtAnnouncePeer:
+			return false
+		}
+	}
 	if ipAddr, ok := tryIpPortFromNetAddr(p.Addr); ok {
 		if cl.badPeerIPPort(ipAddr.IP, ipAddr.Port) {
 			torrent.Add("peers not added because of bad addr", 1)
@@ -2290,7 +2297,7 @@ func (t *Torrent) deletePeerConn(c *PeerConn) (ret bool) {
 	// Avoid adding a drop event more than once. Probably we should track whether we've generated
 	// the drop event against the PexConnState instead.
 	if ret {
-		if t.peerExchangeEnabled() {
+		if !t.cl.config.DisablePEX {
 			t.pex.Drop(c)
 		}
 	}
@@ -3243,12 +3250,13 @@ func (t *Torrent) finishHash(index pieceIndex) {
 		level = slog.LevelWarn
 	}
 	t.lockDomain()
+	passed := correct && !short && copyErr == nil
 	t.slogger().Log(context.Background(), level, "finished hashing piece",
 		"piece", index,
-		"correct", correct,
+		"correct", passed,
 		"failedPeers", failedPeers,
 		"err", copyErr)
-	if correct {
+	if passed {
 		if len(failedPeers) > 0 {
 			t.deferExclusive(func() {
 				for peer := range failedPeers {
@@ -3261,8 +3269,8 @@ func (t *Torrent) finishHash(index pieceIndex) {
 		t.smartBanCache.ForgetBlockSeq(iterRange(t.pieceRequestIndexBegin(index), t.pieceRequestIndexBegin(index+1)))
 	}
 	p.state().check = pieceCheckIdle
-	t.countPieceHashed(correct, short, copyErr)
-	t.pieceHashed(index, correct, copyErr)
+	t.countPieceHashed(passed, short, copyErr)
+	t.pieceHashed(index, passed, copyErr)
 	t.updatePiecePriority(index, "Torrent.finishHash")
 	t.activePieceHashes--
 	if t.activePieceHashes == 0 {

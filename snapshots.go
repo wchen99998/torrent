@@ -50,6 +50,7 @@ func (t *Torrent) FileSnapshots() []FileSnapshot {
 		fi := f.fi
 		fi.Path = append([]string(nil), fi.Path...)
 		fi.PathUtf8 = append([]string(nil), fi.PathUtf8...)
+		fi.SymlinkPath = append([]string(nil), fi.SymlinkPath...)
 		state, _ := f.StorageState()
 		ret = append(ret, FileSnapshot{
 			Index:             f.index,
@@ -66,12 +67,12 @@ func (t *Torrent) FileSnapshots() []FileSnapshot {
 	return ret
 }
 
-// PeerSnapshots returns per-peer state for consumers without exposing mutable
-// peer internals.
+// PeerSnapshots returns per-peer state for BitTorrent peer connections without
+// exposing mutable peer internals or WebSeed URLs (which may contain credentials).
 func (t *Torrent) PeerSnapshots() []PeerSnapshot {
 	t.rLockDomain()
 	defer t.rUnlockDomain()
-	ret := make([]PeerSnapshot, 0, len(t.conns)+len(t.webSeeds))
+	ret := make([]PeerSnapshot, 0, len(t.conns))
 	for c := range t.conns {
 		stats := c.baseStats()
 		stats.LastWriteUploadRate = c.lastWriteUploadRate()
@@ -104,21 +105,6 @@ func (t *Torrent) PeerSnapshots() []PeerSnapshot {
 				pieces.AddRange(0, uint64(t.numPieces()))
 			}
 			snap.RemoteBitfield = packPieceBitfield(t.numPieces(), pieces)
-		}
-		ret = append(ret, snap)
-	}
-	for _, ws := range t.webSeeds {
-		stats := ws.baseStats()
-		if t.haveInfo() {
-			stats.RemotePieceCount = pieceIndex(ws.client.Pieces.GetCardinality())
-		}
-		snap := PeerSnapshot{
-			RemoteAddr: ws.url.Value(),
-			Stats:      stats,
-			Seeder:     t.haveInfo() && ws.client.Pieces.GetCardinality() >= uint64(t.numPieces()),
-		}
-		if t.haveInfo() {
-			snap.RemoteBitfield = packPieceBitfield(t.numPieces(), ws.client.Pieces.Clone())
 		}
 		ret = append(ret, snap)
 	}

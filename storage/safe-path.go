@@ -9,7 +9,11 @@ import (
 func ToSafeFilePath(fileInfoComponents ...string) (string, error) {
 	safeComps := make([]string, 0, len(fileInfoComponents))
 	for _, comp := range fileInfoComponents {
-		safeComps = append(safeComps, filepath.Clean(comp))
+		cleaned := filepath.Clean(comp)
+		if filepath.IsAbs(cleaned) {
+			return "", fmt.Errorf("path component %q is absolute", comp)
+		}
+		safeComps = append(safeComps, cleaned)
 	}
 	safeFilePath := filepath.Join(safeComps...)
 	// Checking for a leading ".." isn't enough: an absolute path replaces an empty base directory,

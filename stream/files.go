@@ -23,6 +23,7 @@ type FileLease struct {
 	finalized bool
 	released  bool
 	discarded bool
+	retained  bool
 	done      chan struct{}
 }
 
@@ -41,6 +42,30 @@ func (l *FileLease) Release(ctx context.Context) error {
 // Discard finalizes a completed file without preserving completion.
 func (l *FileLease) Discard(ctx context.Context) error {
 	return l.finalize(ctx, true)
+}
+
+// Retain finalizes the lease without releasing or discarding the underlying
+// storage file (leaving verified bytes intact on disk with no .released marker).
+// Use this on shutdown cancellation or transient downstream errors when the
+// completed file should remain available for a future run.
+func (l *FileLease) Retain() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.finalized {
+		return nil
+	}
+	if l.Reader != nil {
+		if err := l.Reader.Close(); err != nil {
+			return err
+		}
+	}
+	l.finalized = true
+	l.retained = true
+	if l.done == nil {
+		l.done = make(chan struct{})
+	}
+	close(l.done)
+	return nil
 }
 
 func (l *FileLease) wasFinalized() bool {
@@ -66,6 +91,13 @@ func (l *FileLease) Discarded() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.discarded
+}
+
+// Retained reports whether Retain has completed successfully.
+func (l *FileLease) Retained() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.retained
 }
 
 // WaitFinalized blocks until Release or Discard completes successfully or ctx is cancelled.
@@ -273,15 +305,14 @@ queue:
 		go func(f *torrent.File) {
 			defer wg.Done()
 			defer func() {
-				f.SetPriority(torrent.PiecePriorityNone)
 				<-slots
 			}()
 			if err := f.WaitVerifiedComplete(waitCtx); err != nil {
+				f.SetPriority(torrent.PiecePriorityNone)
 				results <- err
 				return
 			}
-			// Release any cached storage write handle before handing off the completed file
-			// (e.g. so consumers can safely hardlink the on-disk file before calling Release).
+			// Release any cached storage write handle before handing off the completed file.
 			_ = f.CloseWriter()
 			lease := newLease(ctx, f, opts.Readahead)
 			handlerErr := h(ctx, lease)
@@ -293,6 +324,7 @@ queue:
 					finalizeErr = lease.waitFinalized(ctx)
 				}
 			}
+			f.SetPriority(torrent.PiecePriorityNone)
 			results <- errors.Join(handlerErr, finalizeErr)
 		}(f)
 	}
@@ -412,8 +444,8 @@ func runSelectedFile(
 	results chan<- selectedFileResult,
 ) {
 	f.Download()
-	defer f.SetPriority(torrent.PiecePriorityNone)
 	if err := f.WaitVerifiedComplete(waitCtx); err != nil {
+		f.SetPriority(torrent.PiecePriorityNone)
 		if errors.Is(err, context.Canceled) && handlerCtx.Err() == nil {
 			results <- selectedFileResult{index: f.Index()}
 		} else {
@@ -433,11 +465,12 @@ func runSelectedFile(
 			finalizeErr = lease.waitFinalized(handlerCtx)
 		}
 	}
+	f.SetPriority(torrent.PiecePriorityNone)
 	err := errors.Join(handlerErr, finalizeErr)
 	results <- selectedFileResult{
 		index:     f.Index(),
 		err:       err,
-		completed: err == nil,
+		completed: err == nil && !lease.Retained(),
 	}
 }
 

@@ -1736,7 +1736,11 @@ func makeBuiltinLtepProtocols(pex bool) LocalLtepProtocolMap {
 }
 
 func (c *PeerConn) addBuiltinLtepProtocols(pex bool) {
-	c.LocalLtepProtocolMap = &c.t.cl.defaultLocalLtepProtocolMap
+	if pex {
+		c.LocalLtepProtocolMap = &c.t.cl.defaultLocalLtepProtocolMap
+	} else {
+		c.LocalLtepProtocolMap = &c.t.cl.noPexLocalLtepProtocolMap
+	}
 }
 
 func (pc *PeerConn) WriteExtendedMessage(extName pp.ExtensionName, payload []byte) error {

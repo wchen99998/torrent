@@ -53,6 +53,8 @@ func TestToSafeFilePathNotLocal(t *testing.T) {
 	cases := [][]string{
 		// Replaces an empty base directory.
 		{filepath.FromSlash("/a"), "b"},
+		// Absolute later component must also be rejected.
+		{"dir", filepath.FromSlash("/x")},
 	}
 	if runtime.GOOS == "windows" {
 		cases = append(cases,
