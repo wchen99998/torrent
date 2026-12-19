@@ -428,10 +428,15 @@ func NewClient(cfg *ClientConfig) (cl *Client, err error) {
 	}()
 	builtinListenNetworks := cl.listenNetworks()
 	lf := listen
-	if lp := cl.config.ListenPacket; lp != nil {
+	if cl.config.ListenPacket != nil || cl.config.PeerTCPDialContext != nil {
+		lp := cl.config.ListenPacket
+		tcpDial := cl.config.PeerTCPDialContext
 		lf = func(n network, addr string, f firewallCallback, logger *slog.Logger) (socket, error) {
-			if n.Udp {
+			if n.Udp && lp != nil {
 				return listenUtpFromPacketConn(n.String(), addr, f, logger, lp)
+			}
+			if n.Tcp && tcpDial != nil {
+				return listenTcpWithDialContext(n.String(), addr, tcpDial)
 			}
 			return listen(n, addr, f, logger)
 		}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"io"
+	"net"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -1214,4 +1215,56 @@ func TestSharedBudgetWakeupNotifiesSiblingTorrentPeer(t *testing.T) {
 	qt.Check(t, qt.Equals(gotRemoveReason, updateRequestReason("file unavailable on webseed")))
 	qt.Check(t, qt.Equals(gotWSCloseReason, updateRequestReason("WebSeed.onClose")))
 	qt.Check(t, qt.Equals(gotDropReason, updateRequestReason("Torrent.close")))
+}
+
+func TestPeerTCPDialContextUsedForOutgoingPeerConns(t *testing.T) {
+	var tcpDialCalls atomic.Int32
+	var udpListenCalls atomic.Int32
+
+	srv, err := net.Listen("tcp4", "127.0.0.1:0")
+	qt.Assert(t, qt.IsNil(err))
+	defer srv.Close()
+	go func() {
+		for {
+			c, err := srv.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+
+	cfg := TestingConfig(t)
+	cfg.DisableUTP = false
+	cfg.DisableTCP = false
+	cfg.DisableIPv6 = true
+	cfg.PeerTCPDialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		tcpDialCalls.Add(1)
+		return (&net.Dialer{}).DialContext(ctx, network, addr)
+	}
+	cfg.ListenPacket = func(network, addr string) (net.PacketConn, error) {
+		udpListenCalls.Add(1)
+		return net.ListenPacket(network, addr)
+	}
+
+	cl, err := NewClient(cfg)
+	qt.Assert(t, qt.IsNil(err))
+	defer cl.Close()
+
+	qt.Assert(t, qt.IsTrue(udpListenCalls.Load() >= 1))
+
+	var foundTCP bool
+	for _, d := range cl.dialers {
+		if d.DialerNetwork() == "tcp4" || d.DialerNetwork() == "tcp" {
+			foundTCP = true
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			conn, dialErr := d.Dial(ctx, srv.Addr().String())
+			cancel()
+			qt.Assert(t, qt.IsNil(dialErr))
+			_ = conn.Close()
+			break
+		}
+	}
+	qt.Assert(t, qt.IsTrue(foundTCP))
+	qt.Assert(t, qt.Equals(tcpDialCalls.Load(), int32(1)))
 }

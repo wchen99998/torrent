@@ -66,10 +66,29 @@ var tcpListenConfig = net.ListenConfig{
 	KeepAlive: -1,
 }
 
+type dialContextAdapter func(ctx context.Context, network, addr string) (net.Conn, error)
+
+func (f dialContextAdapter) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	return f(ctx, network, addr)
+}
+
 func listenTcp(network, address string) (s socket, err error) {
+	return listenTcpWithDialContext(network, address, nil)
+}
+
+func listenTcpWithDialContext(network, address string, dialContext func(ctx context.Context, network, addr string) (net.Conn, error)) (s socket, err error) {
 	l, err := tcpListenConfig.Listen(context.Background(), network, address)
 	if err != nil {
 		return
+	}
+	if dialContext != nil {
+		return tcpSocket{
+			Listener: l,
+			NetworkDialer: NetworkDialer{
+				Network: network,
+				Dialer:  dialContextAdapter(dialContext),
+			},
+		}, nil
 	}
 	netDialer := net.Dialer{
 		// We don't want fallback, as we explicitly manage the IPv4/IPv6 distinction ourselves,

@@ -110,6 +110,9 @@ type ClientConfig struct {
 	// Defines ListenPacket func to use for the uTP socket (which the DHT server shares). If set,
 	// uTP and DHT run over the returned net.PacketConn.
 	ListenPacket func(network, addr string) (net.PacketConn, error)
+	// Defines DialContext func to use for outgoing TCP peer connections when DialForPeerConns is
+	// enabled. If nil, the default TCP net.Dialer is used.
+	PeerTCPDialContext func(ctx context.Context, network, addr string) (net.Conn, error)
 	// cfg.NoDefaultPortForwarding aka cfg.DisableUpnp
 	NoDefaultPortForwarding bool
 	UpnpID                  string
