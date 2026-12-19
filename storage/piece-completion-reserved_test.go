@@ -29,6 +29,9 @@ func TestPieceCompletionFilePathsReserved(t *testing.T) {
 	}{
 		{info: metainfo.Info{Name: ".torrent.db"}, reserved: true},
 		{info: metainfo.Info{Name: ".torrent.bolt.db"}, reserved: true},
+		{info: metainfo.Info{Name: "goaria.session"}, reserved: true},
+		{info: metainfo.Info{Name: ".goaria.session.tmp-123"}, reserved: true},
+		{info: metainfo.Info{Name: "goaria.session.lock"}, reserved: true},
 		{info: metainfo.Info{Name: ".torrent.db.part"}, reserved: true},
 		{info: metainfo.Info{Name: ".torrent.db-shm.part"}, reserved: true},
 		{info: metainfo.Info{Name: ".Torrent.DB-wal", Files: files("a")}, reserved: true},

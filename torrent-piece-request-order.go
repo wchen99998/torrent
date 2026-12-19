@@ -12,7 +12,7 @@ import (
 // It's probably possible to track whether the piece moves around in the btree to be more efficient
 // about triggering request updates.
 func (t *Torrent) updatePieceRequestOrderPiece(pieceIndex int) (changed bool) {
-	if t.storage == nil {
+	if t.storage == nil || !t.pieceRequestOrderInitialized {
 		return false
 	}
 	pro, ok := t.cl.pieceRequestOrder[t.clientPieceRequestOrderKey()]
@@ -41,6 +41,7 @@ func (t *Torrent) clientPieceRequestOrderKey() clientPieceRequestOrderKeySumType
 }
 
 func (t *Torrent) deletePieceRequestOrder() {
+	t.pieceRequestOrderInitialized = false
 	if t.storage == nil {
 		return
 	}

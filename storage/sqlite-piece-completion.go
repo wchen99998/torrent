@@ -34,7 +34,10 @@ func (me *sqlitePieceCompletion) Persistent() bool {
 	return true
 }
 
-var _ PieceCompletion = (*sqlitePieceCompletion)(nil)
+var (
+	_ PieceCompletion               = (*sqlitePieceCompletion)(nil)
+	_ PieceCompletionTorrentDeleter = (*sqlitePieceCompletion)(nil)
+)
 
 func NewSqlitePieceCompletion(dir string) (ret *sqlitePieceCompletion, err error) {
 	p := filepath.Join(dir, sqlitePieceCompletionFileName)
@@ -94,6 +97,23 @@ func (me *sqlitePieceCompletion) Set(pk metainfo.PieceKey, complete g.Option[boo
 		pk.InfoHash.HexString(), pk.Index, complete.Value)
 	if err != nil {
 		return fmt.Errorf("setting completion for %v: %w", pk, err)
+	}
+	return nil
+}
+
+func (me *sqlitePieceCompletion) DeleteTorrent(ih metainfo.Hash) error {
+	me.mu.Lock()
+	defer me.mu.Unlock()
+	if me.closed {
+		return errors.New("closed")
+	}
+	err := sqlitex.Exec(
+		me.db,
+		`delete from piece_completion where infohash=?`,
+		nil,
+		ih.HexString())
+	if err != nil {
+		return fmt.Errorf("deleting completion for torrent %v: %w", ih, err)
 	}
 	return nil
 }

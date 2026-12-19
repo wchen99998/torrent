@@ -100,6 +100,10 @@ type Client struct {
 	// info has been obtained, there's no knowing if an infohash belongs to v1 or v2. TODO: Make
 	// this a weak pointer.
 	torrentsByShortHash map[InfoHash]*Torrent
+	// Short infohashes whose prior Torrent was dropped and is still draining
+	// storage asynchronously outside cl.lock(). New AddTorrent calls wait on
+	// the channel before creating a replacement Torrent (NEW-02).
+	closingTorrents map[metainfo.Hash]chan struct{}
 
 	// Piece request orderings grouped by storage. Value is value type because all fields are
 	// references.
@@ -354,6 +358,7 @@ func (cl *Client) init(cfg *ClientConfig) {
 	g.MakeMap(&cl.torrentsByShortHash)
 	g.MakeMap(&cl.torrents)
 	cl.torrentsByShortHash = make(map[metainfo.Hash]*Torrent)
+	cl.closingTorrents = make(map[metainfo.Hash]chan struct{})
 	cl.event.L = cl.locker()
 	cl.ipBlockList = cfg.IPBlocklist
 	cl.httpClient = &http.Client{
@@ -1634,12 +1639,39 @@ func (cl *Client) AddTorrentInfoHash(infoHash metainfo.Hash) (t *Torrent, new bo
 // Deprecated. Adds a torrent by InfoHash with a custom Storage implementation.
 // If the torrent already exists then this Storage is ignored and the
 // existing torrent returned with `new` set to `false`
+// waitClosingShortHashesLocked waits (releasing cl.lock() while blocked) until
+// any dropped Torrent with matching short infohash finishes closing its storage.
+func (cl *Client) waitClosingShortHashesLocked(hashes ...metainfo.Hash) {
+	for {
+		var waitCh chan struct{}
+		for _, h := range hashes {
+			if h.IsZero() {
+				continue
+			}
+			if ch, ok := cl.closingTorrents[h]; ok {
+				waitCh = ch
+				break
+			}
+		}
+		if waitCh == nil {
+			return
+		}
+		cl.unlock()
+		<-waitCh
+		cl.lock()
+	}
+}
+
 func (cl *Client) AddTorrentInfoHashWithStorage(
 	infoHash metainfo.Hash,
 	specStorage storage.ClientImpl,
 ) (t *Torrent, new bool) {
 	cl.lock()
 	defer cl.unlock()
+	cl.waitClosingShortHashesLocked(infoHash)
+	if cl.closed.IsSet() {
+		return nil, false
+	}
 	t, ok := cl.torrentsByShortHash[infoHash]
 	if ok {
 		return
@@ -1667,6 +1699,15 @@ func (cl *Client) AddTorrentOpt(opts AddTorrentOpts) (t *Torrent, new bool) {
 	infoHash := opts.InfoHash
 	panicif.True(infoHash.IsZero() && !opts.InfoHashV2.Ok)
 	cl.lock()
+	if opts.InfoHashV2.Ok {
+		cl.waitClosingShortHashesLocked(infoHash, *opts.InfoHashV2.Value.ToShort())
+	} else {
+		cl.waitClosingShortHashesLocked(infoHash)
+	}
+	if cl.closed.IsSet() {
+		cl.unlock()
+		return nil, false
+	}
 	var ok bool
 	if !infoHash.IsZero() {
 		t, ok = cl.torrentsByShortHash[infoHash]
@@ -1749,6 +1790,9 @@ func (cl *Client) AddTorrentSpec(spec *TorrentSpec) (t *Torrent, new bool, err e
 	opts := spec.AddTorrentOpts
 	opts.PieceLayers = spec.PieceLayers
 	t, new = cl.AddTorrentOpt(opts)
+	if t == nil {
+		return nil, false, errors.New("client closed")
+	}
 	modSpec := *spec
 	// ChunkSize was already applied by adding a new Torrent, and MergeSpec disallows changing it.
 	modSpec.ChunkSize = 0

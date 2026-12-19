@@ -69,6 +69,10 @@ func (r requestStrategyTorrent) PieceCountUnverified(i int) bool {
 	return s.check != pieceCheckIdle || p.queuedForHash()
 }
 
+func (r requestStrategyTorrent) PieceAvailability(i int) int {
+	return r.t.piece(i).availability()
+}
+
 func (r requestStrategyTorrent) PieceLength() int64 {
 	return r.t.info.PieceLength
 }

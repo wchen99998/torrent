@@ -20,6 +20,8 @@ func (t *testTorrent) PieceRequest(i int) bool {
 
 func (t *testTorrent) PieceCountUnverified(int) bool { return false }
 
+func (t *testTorrent) PieceAvailability(int) int { return 1 }
+
 func (t *testTorrent) PieceLength() int64 { return 1 << 14 }
 
 type testInput struct {
@@ -56,6 +58,51 @@ func TestGetRequestablePiecesStopsAtUnwantedPieces(t *testing.T) {
 	}
 	if !slices.Equal(tor.checked, want) {
 		t.Errorf("checked %v, want only the wanted pieces %v", tor.checked, want)
+	}
+}
+
+type verifyingBudgetTorrent struct {
+	requestable map[int]bool
+	verifying   map[int]bool
+	avail       map[int]int
+}
+
+func (t *verifyingBudgetTorrent) PieceRequest(i int) bool         { return t.requestable[i] }
+func (t *verifyingBudgetTorrent) PieceCountUnverified(i int) bool { return t.verifying[i] }
+func (t *verifyingBudgetTorrent) PieceAvailability(i int) int     { return t.avail[i] }
+func (t *verifyingBudgetTorrent) PieceLength() int64              { return 1 << 14 }
+
+type budgetInput struct {
+	t                  Torrent
+	maxUnverifiedBytes int64
+}
+
+func (in budgetInput) Torrent(metainfo.Hash) Torrent { return in.t }
+func (budgetInput) Capacity() (int64, bool)          { return 0, false }
+func (in budgetInput) MaxUnverifiedBytes() int64     { return in.maxUnverifiedBytes }
+
+// A-10: Locally verifying pieces (hashing/marking/queued) must still consume
+// maxUnverifiedBytes even when their last peer disconnected (availability == 0).
+func TestGetRequestablePiecesChargesVerifyingPiecesWithoutPeerAvailability(t *testing.T) {
+	ih := unique.Make(metainfo.Hash{})
+	pro := NewPieceOrder(NewAjwernerBtree(), 0)
+	// Piece 0: higher priority, locally verifying (not requestable), 0 peer availability.
+	pro.Add(PieceRequestOrderKey{InfoHash: ih, Index: 0}, PieceRequestOrderState{Priority: types.PiecePriorityHigh, Availability: 0})
+	// Piece 1: lower priority, requestable with availability 1.
+	pro.Add(PieceRequestOrderKey{InfoHash: ih, Index: 1}, PieceRequestOrderState{Priority: types.PiecePriorityNormal, Availability: 1})
+
+	tor := &verifyingBudgetTorrent{
+		requestable: map[int]bool{0: false, 1: true},
+		verifying:   map[int]bool{0: true, 1: false},
+		avail:       map[int]int{0: 0, 1: 1},
+	}
+	var requested []int
+	GetRequestablePieces(budgetInput{t: tor, maxUnverifiedBytes: 1 << 14}, pro, func(_ metainfo.Hash, index int, _ PieceRequestOrderState) bool {
+		requested = append(requested, index)
+		return true
+	})
+	if len(requested) != 0 {
+		t.Fatalf("expected verifying piece 0 to exhaust budget and block piece 1, but requested %v", requested)
 	}
 }
 

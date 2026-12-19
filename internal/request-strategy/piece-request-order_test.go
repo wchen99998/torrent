@@ -127,3 +127,86 @@ func TestPieceOrderRanksUnavailableAfterAvailable(t *testing.T) {
 		t.Fatalf("unexpected piece order: %v, want [1 0]", got)
 	}
 }
+
+type fakeRequestTorrent struct {
+	pieceLen int64
+	avail    map[int]int
+}
+
+func (f fakeRequestTorrent) PieceLength() int64            { return f.pieceLen }
+func (f fakeRequestTorrent) PieceRequest(int) bool         { return true }
+func (f fakeRequestTorrent) PieceCountUnverified(int) bool { return true }
+func (f fakeRequestTorrent) PieceAvailability(i int) int   { return f.avail[i] }
+
+type fakeRequestInput struct {
+	t                  fakeRequestTorrent
+	maxUnverifiedBytes int64
+}
+
+func (f fakeRequestInput) Torrent(metainfo.Hash) Torrent { return f.t }
+func (f fakeRequestInput) Capacity() (int64, bool)       { return 0, false }
+func (f fakeRequestInput) MaxUnverifiedBytes() int64     { return f.maxUnverifiedBytes }
+
+func TestGetRequestablePiecesUnavailablePartialDoesNotStarveAvailable(t *testing.T) {
+	const pieceLen = 4 << 20
+	ihHandle := unique.Make(metainfo.Hash{1})
+	pro := NewPieceOrder(NewTidwallBtree(), 17)
+	avail := make(map[int]int, 17)
+	// 16 partial unavailable pieces totaling 64 MiB (even if cached state is stale=1!).
+	for i := range 16 {
+		pro.Add(PieceRequestOrderKey{InfoHash: ihHandle, Index: i}, PieceRequestOrderState{
+			Priority:     types.PiecePriorityNormal,
+			Partial:      true,
+			Availability: 1, // stale cached positive availability after seeder disconnect
+		})
+		avail[i] = 0 // live availability is 0
+	}
+	// 1 non-partial piece with live availability > 0 sorted after the partial pieces.
+	pro.Add(PieceRequestOrderKey{InfoHash: ihHandle, Index: 16}, PieceRequestOrderState{
+		Priority:     types.PiecePriorityNormal,
+		Partial:      false,
+		Availability: 1,
+	})
+	avail[16] = 1
+	in := fakeRequestInput{
+		t:                  fakeRequestTorrent{pieceLen: pieceLen, avail: avail},
+		maxUnverifiedBytes: 16 * pieceLen,
+	}
+	sawAvailable := false
+	GetRequestablePieces(in, pro, func(_ metainfo.Hash, pieceIndex int, _ PieceRequestOrderState) bool {
+		if pieceIndex == 16 {
+			sawAvailable = true
+		}
+		return true
+	})
+	if !sawAvailable {
+		t.Fatal("available piece 16 was starved by unavailable partial pieces consuming MaxUnverifiedBytes")
+	}
+}
+
+func TestGetRequestablePiecesLiveAvailabilityEnforcesCapAfterHaveAll(t *testing.T) {
+	const pieceLen = 4 << 20
+	ihHandle := unique.Make(metainfo.Hash{2})
+	pro := NewPieceOrder(NewTidwallBtree(), 10)
+	avail := make(map[int]int, 10)
+	// Cached availability is 0 (added before full seed sent HaveAll), live availability is 1.
+	for i := range 10 {
+		pro.Add(PieceRequestOrderKey{InfoHash: ihHandle, Index: i}, PieceRequestOrderState{
+			Priority:     types.PiecePriorityNormal,
+			Availability: 0,
+		})
+		avail[i] = 1
+	}
+	in := fakeRequestInput{
+		t:                  fakeRequestTorrent{pieceLen: pieceLen, avail: avail},
+		maxUnverifiedBytes: 3 * pieceLen,
+	}
+	var got []int
+	GetRequestablePieces(in, pro, func(_ metainfo.Hash, pieceIndex int, _ PieceRequestOrderState) bool {
+		got = append(got, pieceIndex)
+		return true
+	})
+	if len(got) != 3 {
+		t.Fatalf("expected MaxUnverifiedBytes cap of 3 pieces, got %d (%v)", len(got), got)
+	}
+}

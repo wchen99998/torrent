@@ -337,14 +337,20 @@ func (cn *PeerConn) close() {
 	if cn.updateRequestsTimer != nil {
 		cn.updateRequestsTimer.Stop()
 	}
+	var availDropped bool
 	if cn.t != nil {
 		// Before the wireState, which has the peer's pieces, is dropped.
-		cn.t.decPeerPieceAvailability(cn)
+		availDropped = cn.t.decPeerPieceAvailability(cn)
 	}
 	if cn.t != nil {
 		// Removing the conn from the Torrent straight away means nothing there reaches it after its
 		// wireState is gone. deletePeerConn calls onWireClosed.
 		cn.t.deletePeerConn(cn)
+		if availDropped && !cn.t.closed.IsSet() {
+			// Full-seed or last-source departure changes live availability and
+			// maxUnverifiedBytes budget eligibility even when it dropped zero active requests (A-10).
+			cn.t.updateRequestsOfSharedBudgetLowOnRequests("peer availability dropped")
+		}
 	} else {
 		cn.onWireClosed("PeerConn.onClose")
 	}
@@ -608,8 +614,9 @@ func (cn *PeerConn) peerSentHaveNone() error {
 // the set of conns with all pieces, and requests.
 func (cn *PeerConn) applyPiecesChange(change *peerWire.PiecesChange, reason updateRequestReason) {
 	t := cn.t
+	lostAll := false
 	if change.WasAll && !change.NowAll {
-		t.deleteConnWithAllPieces(cn)
+		lostAll = t.deleteConnWithAllPieces(cn)
 	}
 	change.Lost.Iterate(func(x uint32) bool {
 		t.decPieceAvailability(pieceIndex(x))
@@ -630,6 +637,9 @@ func (cn *PeerConn) applyPiecesChange(change *peerWire.PiecesChange, reason upda
 	}
 	if shouldUpdateRequests {
 		cn.onNeedUpdateRequests(reason)
+	}
+	if lostAll && t.haveInfo() && (len(t.conns) > 1 || (t.storage != nil && t.storage.Capacity != nil)) {
+		t.updateRequestsOfSharedBudgetLowOnRequests(reason)
 	}
 	cn.peerPiecesChanged()
 }
@@ -1786,7 +1796,7 @@ file:
 			if !pc.peerHasPiece(torrentPieceIndex) {
 				continue file
 			}
-			if pc.t.pieces[torrentPieceIndex].hashV2 == nil {
+			if pc.t.pieces[torrentPieceIndex].hashV2.Load() == nil {
 				haveAllHashes = false
 			}
 		}
@@ -1870,9 +1880,19 @@ func (pc *PeerConn) onReadHashes(msg *pp.Message) (err error) {
 		log.Info,
 		"got piece hashes for file %v (num pieces %v)",
 		file, numPieces)
-	for filePieceIndex, peerHash := range hashes {
-		torrentPieceIndex := file.BeginPieceIndex() + filePieceIndex
-		pc.t.piece(torrentPieceIndex).setV2Hash(peerHash)
+	installedAny := false
+	for _, matchingFile := range pc.t.getFilesByPiecesRoot(expectedPiecesRoot) {
+		if matchingFile.numPieces() != len(hashes) {
+			continue
+		}
+		installedAny = true
+		for filePieceIndex, peerHash := range hashes {
+			torrentPieceIndex := matchingFile.BeginPieceIndex() + filePieceIndex
+			pc.t.piece(torrentPieceIndex).setV2Hash(peerHash)
+		}
+	}
+	if installedAny {
+		pc.t.onNeedUpdateRequests("PeerConn.onReadHashes")
 	}
 	return nil
 }

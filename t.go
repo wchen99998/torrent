@@ -134,12 +134,15 @@ func (t *Torrent) Drop() {
 		return
 	}
 	t.cl.lock()
-	defer t.cl.unlock()
 	if t.closed.IsSet() {
+		t.cl.unlock()
 		return
 	}
 	var wg sync.WaitGroup
 	t.close(&wg)
+	// Wait for storage closure outside cl.lock() (matching Client.Close) so any
+	// in-flight storage callback needing client/domain read locks cannot deadlock.
+	t.cl.unlock()
 	wg.Wait()
 }
 

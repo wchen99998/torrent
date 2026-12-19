@@ -33,6 +33,7 @@ type TorrentGauges struct {
 	TotalPeers       int
 	PendingPeers     int
 	ActivePeers      int
+	ActiveWebSeeds   int
 	ConnectedSeeders int
 	HalfOpenPeers    int
 	PiecesComplete   int

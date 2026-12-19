@@ -89,19 +89,29 @@ func GetRequestablePieces(
 			}
 			*storageLeft -= pieceLength
 		}
+		verifying := false
 		if t.PieceRequest(item.Key.Index) {
 			if !requestPiece(ih, item.Key.Index, item.State) {
 				// No blocks are being considered from this piece, so it won't result in unverified
 				// bytes.
 				return false
 			}
-		} else if !t.PieceCountUnverified(item.Key.Index) {
+		} else if t.PieceCountUnverified(item.Key.Index) {
+			// Locally hashing/marking/queued pieces consume verification resources
+			// independently of peer availability (A-10).
+			verifying = true
+		} else {
 			// The piece is pristine, and we're not considering it for requests.
 			continue
 		}
-		allTorrentsUnverifiedBytes += pieceLength
-		if maxUnverifiedBytes != 0 && allTorrentsUnverifiedBytes >= maxUnverifiedBytes {
-			break
+		// Charge locally verifying pieces unconditionally; for un-downloaded pieces,
+		// only charge those with live peer/webseed availability so unavailable
+		// high-priority pieces cannot starve available pieces behind them.
+		if verifying || t.PieceAvailability(item.Key.Index) > 0 {
+			allTorrentsUnverifiedBytes += pieceLength
+			if maxUnverifiedBytes != 0 && allTorrentsUnverifiedBytes >= maxUnverifiedBytes {
+				break
+			}
 		}
 	}
 	return true

@@ -164,14 +164,16 @@ func (fst fileTorrentImplIO) writeFileAt(
 	extent segments.Extent,
 	torrentOff int64,
 ) (n int, err error) {
+	// Hold file.mu.RLock across the released-state check, writer acquisition, write,
+	// and handle release so markFileReleased (which takes file.mu.Lock) cannot
+	// concurrently unlink or copy boundary bytes under an active write.
 	file.mu.RLock()
-	released := file.released
-	file.mu.RUnlock()
-	if released {
+	defer file.mu.RUnlock()
+	if file.released {
 		return fst.writeReleasedFileAt(fileIndex, file, p, extent, torrentOff)
 	}
 	var f fileWriter
-	f, err = fst.fts.openForWrite(file)
+	f, err = fst.fts.openForWriteLocked(file)
 	if err != nil {
 		return
 	}
@@ -191,7 +193,9 @@ func (fst fileTorrentImplIO) writeReleasedFileAt(
 	torrentOff int64,
 ) (n int, err error) {
 	pieceIndex := metainfo.PieceIndex(torrentOff / fst.fts.info.PieceLength)
-	fileExtent, ok := fst.fts.fileExtentInPiece(fileIndex, int(pieceIndex))
+	// Released fragments only exist for actual multi-file boundary pieces, and
+	// must never collide with a sibling torrent payload/part path (A-01).
+	fileExtent, ok := fst.fts.fileExtentInBoundaryPiece(fileIndex, int(pieceIndex))
 	if !ok {
 		err = ErrFileReleased
 		return
@@ -201,7 +205,12 @@ func (fst fileTorrentImplIO) writeReleasedFileAt(
 		err = ErrFileReleased
 		return
 	}
-	f, err := os.OpenFile(file.releasedPiecePath(int(pieceIndex)), os.O_WRONLY, fst.fts.client.opts.modes().file)
+	fragmentPath := file.releasedPiecePath(int(pieceIndex))
+	if fst.fts.isTorrentPayloadPath(fragmentPath) {
+		err = ErrFileReleased
+		return
+	}
+	f, err := os.OpenFile(fragmentPath, os.O_WRONLY, fst.fts.client.opts.modes().file)
 	if errors.Is(err, fs.ErrNotExist) {
 		err = ErrFileReleased
 		return

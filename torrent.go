@@ -129,8 +129,16 @@ type Torrent struct {
 	storageOpening bool
 	// Storage for torrent data.
 	storage *storage.Torrent
-	// Read-locked for using storage, and write-locked for Closing.
-	storageLock sync.RWMutex
+	// Non-recursive lifetime gate for in-flight storage operations: enterStorageOp
+	// increments storageOps under storageOpMu (never holding any lock across external
+	// storage callbacks, preventing reentrant RWMutex deadlocks), while close() sets
+	// storageClosing and waits for storageOps to drain before calling storage.Close().
+	storageOpMu    sync.Mutex
+	storageClosing bool
+	storageOps     sync.WaitGroup
+	// True once onStorageOpened has inserted all of this torrent's piece keys
+	// into its (possibly shared capped) PieceRequestOrder.
+	pieceRequestOrderInitialized bool
 
 	announceList metainfo.AnnounceList
 
@@ -376,7 +384,7 @@ func (t *Torrent) pieceCompleteUncached(piece pieceIndex) (ret storage.Completio
 	if t.ignoreUnverifiedPieceCompletion && t.pieces[piece].numVerifies == 0 {
 		return
 	}
-	if t.storage == nil {
+	if t.closed.IsSet() || t.storage == nil {
 		return storage.Completion{Complete: false, Ok: false}
 	}
 	return t.piece(piece).Storage().Completion()
@@ -549,6 +557,7 @@ files:
 			p := t.piece(pi)
 			p.setV2Hash(hashes[i])
 		}
+		t.onNeedUpdateRequests("Torrent.addPieceLayersLocked")
 	}
 	return
 }
@@ -587,12 +596,12 @@ func (t *Torrent) setInfo(info *metainfo.Info) error {
 	}
 	info.CachePieceLengths()
 	if t.storageOpener != nil && !t.deferStorageOpen {
-		var err error
 		ctx := log.ContextWithLogger(context.Background(), t.logger)
-		t.storage, err = t.storageOpener.OpenTorrent(ctx, info, *t.canonicalShortInfohash())
+		ts, err := t.storageOpener.OpenTorrent(ctx, info, *t.canonicalShortInfohash())
 		if err != nil {
 			return fmt.Errorf("error opening torrent storage: %w", err)
 		}
+		t.publishStorage(ts)
 	}
 	t.nameMu.Lock()
 	t._numPieces = info.NumPieces()
@@ -654,6 +663,9 @@ func (t *Torrent) onStorageOpened() {
 	t.initPieceRequestOrder()
 	for i := range t.pieces {
 		t.addRequestOrderPiece(i)
+	}
+	t.pieceRequestOrderInitialized = true
+	for i := range t.pieces {
 		t.setInitialPieceCompletionFromStorage(i)
 		t.queueInitialPieceCheck(i)
 	}
@@ -672,6 +684,16 @@ func (t *Torrent) OpenStorage(ctx context.Context, impl storage.ClientImpl) (err
 		t.cl.unlock()
 		return
 	}
+	t.storageOpMu.Lock()
+	if t.storageClosing || t.closed.IsSet() {
+		t.storageOpMu.Unlock()
+		t.cl.unlock()
+		return errTorrentClosed
+	}
+	// Track deferred OpenStorage in storageOps so Drop() waits for OpenTorrent
+	// (and any abandoned Close) to drain before releasing closingTorrents.
+	t.storageOps.Add(1)
+	t.storageOpMu.Unlock()
 	opener := t.storageOpener
 	if impl != nil {
 		opener = storage.NewClient(impl)
@@ -680,25 +702,57 @@ func (t *Torrent) OpenStorage(ctx context.Context, impl storage.ClientImpl) (err
 	infoHash := *t.canonicalShortInfohash()
 	t.storageOpening = true
 	t.cl.unlock()
+
 	ctx = log.ContextWithLogger(ctx, t.logger)
-	ts, err := opener.OpenTorrent(ctx, info, infoHash)
+	ts, openErr := opener.OpenTorrent(ctx, info, infoHash)
+
 	t.cl.lock()
-	defer t.cl.unlock()
 	t.storageOpening = false
-	if err != nil {
-		return fmt.Errorf("opening torrent storage: %w", err)
+	if openErr != nil {
+		t.cl.unlock()
+		t.storageOps.Done()
+		return fmt.Errorf("opening torrent storage: %w", openErr)
 	}
 	if t.closed.IsSet() {
+		// Close abandoned storage OUTSIDE cl.lock() so a reentrant Close callback
+		// (e.g. calling File.Priority) cannot deadlock, while holding storageOps
+		// until Close finishes so closingTorrents stays reserved.
+		t.cl.unlock()
+		var closeErr error
 		if ts.Close != nil {
-			err = ts.Close()
+			closeErr = ts.Close()
 		}
-		return errors.Join(errTorrentClosed, err)
+		t.storageOps.Done()
+		return errors.Join(errTorrentClosed, closeErr)
 	}
-	t.storage = ts
+	t.publishStorage(ts)
+	t.storageOps.Done()
 	t.onStorageOpened()
 	t.onNeedUpdateRequests("OpenStorage")
 	t.cl.event.Broadcast()
+	t.cl.unlock()
 	return nil
+}
+
+func (t *Torrent) publishStorage(ts *storage.Torrent) {
+	t.storageOpMu.Lock()
+	t.storage = ts
+	t.storageOpMu.Unlock()
+}
+
+// enterStorageOp acquires a lifetime reference to t.storage without holding any
+// mutex while the caller executes external storage callbacks. Returns (nil, nil)
+// if storage is unopened or closing.
+func (t *Torrent) enterStorageOp() (*storage.Torrent, func()) {
+	t.storageOpMu.Lock()
+	if t.storageClosing || t.closed.IsSet() || t.storage == nil {
+		t.storageOpMu.Unlock()
+		return nil, nil
+	}
+	st := t.storage
+	t.storageOps.Add(1)
+	t.storageOpMu.Unlock()
+	return st, t.storageOps.Done
 }
 
 func (t *Torrent) checkCanOpenStorage() error {
@@ -913,7 +967,7 @@ func (t *Torrent) pieceState(index pieceIndex) (ret PieceState) {
 	if ret.Ok && !ret.Complete && t.piecePartiallyDownloaded(index) {
 		ret.Partial = true
 	}
-	if t.info.HasV2() && s.hashV2 == nil && p.hasPieceLayer() {
+	if t.info.HasV2() && s.hashV2.Load() == nil && p.hasPieceLayer() {
 		ret.MissingPieceLayerHash = true
 	}
 	return
@@ -1266,8 +1320,10 @@ func (t *Torrent) close(wg *sync.WaitGroup) {
 		t.openNewConnsRetryTimer.Stop()
 	}
 	t.openNewConnsRetryPending = false
+	var closingHashes []metainfo.Hash
 	t.eachShortInfohash(func(short [20]byte) {
 		delete(t.cl.torrentsByShortHash, short)
+		closingHashes = append(closingHashes, short)
 	})
 	t.deferUpdateRegularTrackerAnnouncing()
 	t.closedCtxCancel(errTorrentClosed)
@@ -1275,14 +1331,43 @@ func (t *Torrent) close(wg *sync.WaitGroup) {
 	for _, f := range t.onClose {
 		f()
 	}
-	if t.storage != nil {
+	t.storageOpMu.Lock()
+	t.storageClosing = true
+	st := t.storage
+	t.storageOpMu.Unlock()
+	if st != nil || t.storageOpening {
+		// Reserve each closing short infohash until storage (including any in-flight
+		// deferred OpenStorage, chunk WriteAt, MarkComplete/MarkNotComplete, or
+		// MarkFileReleased) drains & closes so a concurrent AddTorrent cannot reopen
+		// the same payload paths early (NEW-02).
+		var done chan struct{}
+		if len(closingHashes) > 0 {
+			done = make(chan struct{})
+			if t.cl.closingTorrents == nil {
+				t.cl.closingTorrents = make(map[metainfo.Hash]chan struct{})
+			}
+			for _, h := range closingHashes {
+				t.cl.closingTorrents[h] = done
+			}
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			t.storageLock.Lock()
-			defer t.storageLock.Unlock()
-			if f := t.storage.Close; f != nil {
-				err1 := f()
+			defer func() {
+				if done != nil {
+					t.cl.lock()
+					for _, h := range closingHashes {
+						if t.cl.closingTorrents[h] == done {
+							delete(t.cl.closingTorrents, h)
+						}
+					}
+					close(done)
+					t.cl.unlock()
+				}
+			}()
+			t.storageOps.Wait()
+			if st != nil && st.Close != nil {
+				err1 := st.Close()
 				if err1 != nil {
 					t.logger.WithDefaultLevel(log.Warning).Printf("error closing storage: %v", err1)
 				}
@@ -1297,6 +1382,9 @@ func (t *Torrent) close(wg *sync.WaitGroup) {
 	}
 	if t.storage != nil {
 		t.deletePieceRequestOrder()
+		// Dropping a torrent frees any MaxUnverifiedBytes / storage budget it held;
+		// wake idle peers on sibling torrents sharing the same capped request order.
+		t.updateRequestsOfSharedBudgetLowOnRequests("Torrent.close")
 	}
 	t.assertAllPiecesRelativeAvailabilityZero()
 	t.pex.Reset()
@@ -1368,9 +1456,14 @@ func (t *Torrent) offsetRequest(off int64) (req Request, ok bool) {
 }
 
 func (t *Torrent) writeChunk(piece int, begin int64, data []byte) (err error) {
-	if t.storage == nil {
+	_, leave := t.enterStorageOp()
+	if leave == nil {
+		if t.closed.IsSet() {
+			return errTorrentClosed
+		}
 		return errStorageNotOpen
 	}
+	defer leave()
 	n, err := t.piece(piece).Storage().WriteAt(data, begin)
 	if err == nil && n != len(data) {
 		err = io.ErrShortWrite
@@ -1467,7 +1560,6 @@ func (t *Torrent) hashPiece(piece pieceIndex) (
 	err error,
 ) {
 	p := t.piece(piece)
-	p.waitNoPendingWrites()
 	storagePiece := p.Storage()
 
 	v1Hash := p.v1Hash()
@@ -1498,7 +1590,7 @@ func (t *Torrent) hashPiece(piece pieceIndex) (
 		var sum [20]byte
 		sumExactly(sum[:], hw.materialize().Sum)
 		correct = sum == v1Hash.Value
-	} else if hashV2 := p.state().hashV2; hashV2 != nil {
+	} else if hashV2 := p.state().hashV2.Load(); hashV2 != nil {
 		hw := hashWriter{hashCache: v2HashCache}
 		differingPeers, short, err = t.hashPieceWithSpecificHash(piece, &hw)
 		var sum [32]byte
@@ -2315,17 +2407,23 @@ func (t *Torrent) deletePeerConn(c *PeerConn) (ret bool) {
 	return
 }
 
-func (t *Torrent) decPeerPieceAvailability(p *PeerConn) {
+func (t *Torrent) decPeerPieceAvailability(p *PeerConn) bool {
 	if t.deleteConnWithAllPieces(p) {
-		return
+		return true
 	}
 	if !t.haveInfo() {
-		return
+		return false
 	}
+	droppedToZero := false
 	p.peerPieces().Iterate(func(i uint32) bool {
-		t.decPieceAvailability(pieceIndex(i))
+		pi := pieceIndex(i)
+		t.decPieceAvailability(pi)
+		if !droppedToZero && t.piece(pi).availability() == 0 && !t.pieceComplete(pi) && t.piece(pi).purePriority() != PiecePriorityNone {
+			droppedToZero = true
+		}
 		return true
 	})
+	return droppedToZero
 }
 
 func (t *Torrent) assertPendingRequests() {
@@ -2720,6 +2818,11 @@ func (t *Torrent) Stats() TorrentStats {
 
 func (t *Torrent) gauges() (ret TorrentGauges) {
 	ret.ActivePeers = len(t.conns)
+	for _, ws := range t.webSeeds {
+		if len(ws.activeRequests) > 0 {
+			ret.ActiveWebSeeds++
+		}
+	}
 	ret.HalfOpenPeers = len(t.halfOpen)
 	ret.PendingPeers = t.peers.Len()
 	ret.TotalPeers = t.numTotalPeers()
@@ -2966,10 +3069,17 @@ func (t *Torrent) pieceHashed(piece pieceIndex, passed bool, hashIoErr error) {
 		// Piece.Storage reads piece state (notably the v2 hash, which Piece.setV2Hash can write
 		// while we don't hold the domain lock), so obtain it before unlocking.
 		storagePiece := p.Storage()
+		_, leave := t.enterStorageOp()
 		t.unlockDomain()
 		s.race++
-		markErr := storagePiece.MarkComplete()
-		if markErr != nil {
+		var markErr error
+		if leave == nil {
+			markErr = errTorrentClosed
+		} else {
+			markErr = storagePiece.MarkComplete()
+			leave()
+		}
+		if markErr != nil && !errors.Is(markErr, errTorrentClosed) {
 			t.slogger().Error("error marking piece complete", "piece", piece, "err", markErr)
 		}
 		t.lockDomain()
@@ -3038,10 +3148,17 @@ func (t *Torrent) pieceHashed(piece pieceIndex, passed bool, hashIoErr error) {
 
 		// This pattern is copied from MarkComplete above. Note the pattern.
 		storagePiece := p.Storage()
+		_, leave := t.enterStorageOp()
 		t.unlockDomain()
 		s.race++
-		err := storagePiece.MarkNotComplete()
-		if err != nil {
+		var err error
+		if leave == nil {
+			err = errTorrentClosed
+		} else {
+			err = storagePiece.MarkNotComplete()
+			leave()
+		}
+		if err != nil && !errors.Is(err, errTorrentClosed) {
 			t.slogger().Error("error marking piece not complete", "piece", piece, "err", err)
 		}
 		t.lockDomain()
@@ -3131,7 +3248,6 @@ func (t *Torrent) startSinglePieceHasher() bool {
 		return false
 	}
 	t.startHash(pi.Value)
-	t.storageLock.RLock()
 	go t.pieceHasher(pi.Value)
 	return true
 }
@@ -3158,10 +3274,9 @@ func (t *Torrent) pieceHasher(initial pieceIndex) {
 			break
 		}
 		t.startHash(pi)
-		// Unlocking may run exclusive actions, so the storage lock is taken after, or this could
-		// deadlock with exclusive mode waiting on the storage lock (see Piece.setV2Hash).
+		// Unlocking may run exclusive actions; finishHash waits for pending writes before taking
+		// storageLock.RLock() so no goroutine waits on client/domain locks while holding storageLock.
 		t.unlockDomain()
-		t.storageLock.RLock()
 		t.finishHash(pi)
 	}
 	// Hashers for other Torrents may have been held back by the Client-wide limit, or this one
@@ -3224,25 +3339,26 @@ func (t *Torrent) dropBannedPeers() {
 	}
 }
 
-// Storage lock is held, and a slot from Client.tryAcquirePieceHasher. Release storage lock after
-// we're done reading and lock the Torrent's domain. Returns with the domain still held.
+// Called without domain or storage locks held, and holding a slot from Client.tryAcquirePieceHasher.
+// Waits for pending writes before acquiring storageLock.RLock(), then hashes and locks the Torrent's
+// domain. Returns with the domain still held.
 func (t *Torrent) finishHash(index pieceIndex) {
 	p := t.piece(index)
-	// Do we really need to spell out that it's a copy error? If it's a failure to hash the hash
-	// will just be wrong.
+	// Drain pending writes BEFORE acquiring a storage lifetime reference so a writer
+	// needing the client/domain lock to decrement pendingWrites can never deadlock.
+	p.waitNoPendingWrites()
 	var (
 		correct     bool
 		failedPeers map[bannableAddr]struct{}
 		short       bool
 		copyErr     error
 	)
-	// The storage lock may be taken after the Torrent is closed, so its storage could be closed.
-	if t.closed.IsSet() {
+	if _, leave := t.enterStorageOp(); leave == nil {
 		copyErr = errTorrentClosed
 	} else {
 		correct, failedPeers, short, copyErr = t.hashPiece(index)
+		leave()
 	}
-	t.storageLock.RUnlock()
 	level := slog.LevelDebug
 	switch copyErr {
 	case nil, io.EOF, errTorrentClosed:
@@ -3272,6 +3388,11 @@ func (t *Torrent) finishHash(index pieceIndex) {
 	t.countPieceHashed(passed, short, copyErr)
 	t.pieceHashed(index, passed, copyErr)
 	t.updatePiecePriority(index, "Torrent.finishHash")
+	if passed && !t.closed.IsSet() {
+		// Completing verification frees MaxUnverifiedBytes budget; wake idle peers
+		// on this torrent and any siblings sharing the same capped request order (A-10).
+		t.updateRequestsOfSharedBudgetLowOnRequests("Torrent.finishHash")
+	}
 	t.activePieceHashes--
 	if t.activePieceHashes == 0 {
 		t.deferUpdateComplete()
@@ -3482,6 +3603,7 @@ func (t *Torrent) DisallowDataDownload() {
 
 func (t *Torrent) disallowDataDownloadLocked() {
 	t.dataDownloadDisallowed.Set()
+	t.cl.event.Broadcast()
 	// Could check if peer request state is empty/not interested?
 	t.onNeedUpdateRequests("disallow data download")
 	for c := range t.conns {
@@ -3500,6 +3622,7 @@ func (t *Torrent) AllowDataDownload() {
 	if !t.dataDownloadDisallowed.Clear() {
 		return
 	}
+	t.cl.event.Broadcast()
 	t.updateAllPiecePriorities("data download allowed")
 	t.onNeedUpdateRequests("allow data download")
 }
@@ -3545,6 +3668,25 @@ func (t *Torrent) updateRequestsOfConnsLowOnRequests(reason updateRequestReason)
 			c.onNeedUpdateRequests(reason)
 		}
 	}
+}
+
+// updateRequestsOfSharedBudgetLowOnRequests propagates budget-releasing wakeups
+// to low-request peers on this torrent and any other torrents sharing the same
+// capped PieceRequestOrder capacity group (A-10).
+func (t *Torrent) updateRequestsOfSharedBudgetLowOnRequests(reason updateRequestReason) {
+	t.updateRequestsOfConnsLowOnRequests(reason)
+	if t.storage == nil || t.storage.Capacity == nil {
+		return
+	}
+	capKey := t.storage.Capacity
+	t.deferExclusive(func() {
+		for other := range t.cl.torrents {
+			if other == t || other.closed.IsSet() || other.storage == nil || other.storage.Capacity != capKey {
+				continue
+			}
+			other.updateRequestsOfConnsLowOnRequests(reason)
+		}
+	})
 }
 
 // Notify everything chunks can be requested from that its requests should be updated.
@@ -4065,12 +4207,12 @@ func (t *Torrent) canonicalShortInfohash() *infohash.T {
 }
 
 func (t *Torrent) CloseWriters() error {
-	t.storageLock.RLock()
-	defer t.storageLock.RUnlock()
-	if t.storage == nil {
+	st, leave := t.enterStorageOp()
+	if leave == nil {
 		return nil
 	}
-	return t.storage.CloseWriters()
+	defer leave()
+	return st.CloseWriters()
 }
 
 func (t *Torrent) iterShortInfohashes() iter.Seq[shortInfohash] {
@@ -4106,6 +4248,16 @@ func (t *Torrent) getFileByPiecesRoot(hash [32]byte) *File {
 	return nil
 }
 
+func (t *Torrent) getFilesByPiecesRoot(hash [32]byte) []*File {
+	var matched []*File
+	for _, f := range *t.files {
+		if f.piecesRoot.Ok && f.piecesRoot.Value == hash {
+			matched = append(matched, f)
+		}
+	}
+	return matched
+}
+
 func (t *Torrent) pieceLayers() (pieceLayers map[string]string) {
 	if t.files == nil {
 		return
@@ -4120,7 +4272,7 @@ file:
 		key := f.piecesRoot.Value
 		var value strings.Builder
 		for i := f.BeginPieceIndex(); i < f.EndPieceIndex(); i++ {
-			hashPtr := t.pieces[i].hashV2
+			hashPtr := t.pieces[i].hashV2.Load()
 			if hashPtr == nil {
 				// All hashes must be present. This implementation should handle missing files, so
 				// move on to the next file.

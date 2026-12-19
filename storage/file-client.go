@@ -128,15 +128,6 @@ func (fs *fileClientImpl) OpenTorrent(
 			return
 		}
 	}
-	for i, fileInfo := range metainfoFileInfos {
-		if fileInfo.Length == 0 && !isPaddingFile(&fileInfo) {
-			err = createNativeZeroLengthFile(files[i].safeOsPath, fs.opts.modes())
-			if err != nil {
-				err = fmt.Errorf("creating zero length file: %w", err)
-				return
-			}
-		}
-	}
 	t := &fileTorrentImpl{
 		info,
 		files,
@@ -148,12 +139,23 @@ func (fs *fileClientImpl) OpenTorrent(
 		fs,
 	}
 	t.loadReleasedFileMarkers()
+	for i, fileInfo := range metainfoFileInfos {
+		if fileInfo.Length == 0 && !isPaddingFile(&fileInfo) && !files[i].released {
+			err = createNativeZeroLengthFile(files[i].safeOsPath, fs.opts.modes())
+			if err != nil {
+				_ = t.Close()
+				err = fmt.Errorf("creating zero length file: %w", err)
+				return
+			}
+		}
+	}
 	if checkpointer, ok := fs.opts.PieceCompletion.(PieceCompletionCheckpointer); ok {
 		t.checkpoint = newTorrentCheckpointBuffer(t, checkpointer)
 	}
 	if t.partFiles() {
 		err = t.setCompletionFromPartFiles()
 		if err != nil {
+			_ = t.Close()
 			err = fmt.Errorf("setting completion from part files: %w", err)
 			return
 		}

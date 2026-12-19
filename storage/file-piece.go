@@ -34,11 +34,22 @@ var _ interface {
 
 func (me *filePieceImpl) Flush() (err error) {
 	for fileIndex, extent := range me.fileExtents() {
+		if extent.Length == 0 {
+			continue
+		}
 		file := me.t.file(fileIndex)
+		file.mu.RLock()
+		released := file.released
 		name := me.t.pathForWrite(&file)
-		err1 := me.t.io.flush(name, extent.Start, extent.Length)
+		off := extent.Start
+		if released {
+			name = file.releasedPiecePath(me.p.Index())
+			off = 0
+		}
+		file.mu.RUnlock()
+		err1 := me.t.io.flush(name, off, extent.Length)
 		if err1 != nil {
-			err = errors.Join(err, fmt.Errorf("flushing %q:%v+%v: %w", name, extent.Start, extent.Length, err1))
+			err = errors.Join(err, fmt.Errorf("flushing %q:%v+%v: %w", name, off, extent.Length, err1))
 			return
 		}
 	}
@@ -91,10 +102,15 @@ func (me *filePieceImpl) pieceCompletion() PieceCompletion {
 
 func (me *filePieceImpl) Completion() (c Completion) {
 	c = me.t.getCompletion(me.p.Index())
-	if !c.Ok && c.Err == nil && me.dataMissing() {
-		// Nothing to hash: the piece can't be complete, and saying so lets it be requested right
-		// away rather than after a check of everything already in storage.
-		return Completion{Ok: true}
+	if !c.Ok && c.Err == nil {
+		if me.allFilesReleased() {
+			return Completion{Ok: true, Complete: true}
+		}
+		if me.dataMissing() {
+			// Nothing to hash: the piece can't be complete, and saying so lets it be requested right
+			// away rather than after a check of everything already in storage.
+			return Completion{Ok: true}
+		}
 	}
 	if !c.Ok || c.Err != nil {
 		return c
@@ -103,6 +119,26 @@ func (me *filePieceImpl) Completion() (c Completion) {
 		c = me.checkCompleteFileSizes()
 	}
 	return
+}
+
+// Reports whether every stored (non-padding, non-empty) file extent in this piece has been
+// intentionally released.
+func (me *filePieceImpl) allFilesReleased() bool {
+	hasExtent := false
+	for i, extent := range me.fileExtents() {
+		if extent.Length == 0 {
+			continue
+		}
+		hasExtent = true
+		file := me.t.file(i)
+		file.mu.RLock()
+		released := file.released
+		file.mu.RUnlock()
+		if !released {
+			return false
+		}
+	}
+	return hasExtent
 }
 
 func (me *filePieceImpl) iterFileSegments() iter.Seq2[int, segments.Extent] {
@@ -127,6 +163,17 @@ func (me *filePieceImpl) dataMissing() bool {
 		}
 		file := me.t.file(i)
 		file.mu.RLock()
+		if file.released {
+			s, err := os.Stat(file.releasedPiecePath(me.p.Index()))
+			file.mu.RUnlock()
+			if errors.Is(err, fs.ErrNotExist) {
+				return true
+			}
+			if err == nil && s.Size() < extent.Length {
+				return true
+			}
+			continue
+		}
 		s, err := os.Stat(file.safeOsPath)
 		if me.partFiles() && errors.Is(err, fs.ErrNotExist) {
 			s, err = os.Stat(file.partFilePath())
@@ -451,21 +498,34 @@ func (me *filePieceImpl) partFiles() bool {
 func (me *filePieceImpl) checkpointTargets() []fileCheckpointTarget {
 	targets := make([]fileCheckpointTarget, 0, len(me.t.files))
 	seen := make(map[string]struct{})
-	for fileIndex := range me.fileExtents() {
+	for fileIndex, extent := range me.fileExtents() {
+		if extent.Length == 0 {
+			continue
+		}
 		f := me.t.file(fileIndex)
-		primary := me.t.pathForWrite(&f)
+		f.mu.RLock()
+		released := f.released
+		var primary, fallback string
+		length := f.length()
+		if released {
+			primary = f.releasedPiecePath(me.p.Index())
+			length = extent.Length
+		} else {
+			primary = me.t.pathForWrite(&f)
+			if primary != f.safeOsPath {
+				fallback = f.safeOsPath
+			}
+		}
+		f.mu.RUnlock()
 		if _, ok := seen[primary]; ok {
 			continue
 		}
 		seen[primary] = struct{}{}
-		target := fileCheckpointTarget{
-			primary: primary,
-			length:  f.length(),
-		}
-		if primary != f.safeOsPath {
-			target.fallback = f.safeOsPath
-		}
-		targets = append(targets, target)
+		targets = append(targets, fileCheckpointTarget{
+			primary:  primary,
+			fallback: fallback,
+			length:   length,
+		})
 	}
 	return targets
 }
@@ -521,7 +581,7 @@ func (me *filePieceImpl) writeFileTo(w io.Writer, fileIndex int, extent segments
 	released := file.released
 	file.mu.RUnlock()
 	if released {
-		return me.writeReleasedFileTo(w, file, extent)
+		return me.writeReleasedFileTo(w, fileIndex, file, extent)
 	}
 	// Do we want io.WriterTo here, or are we happy to let that be type asserted in io.CopyN?
 	var f fileReader
@@ -564,8 +624,19 @@ func (me *filePieceImpl) writeFileTo(w io.Writer, fileIndex int, extent segments
 	return
 }
 
-func (me *filePieceImpl) writeReleasedFileTo(w io.Writer, file file, extent segments.Extent) (written int64, err error) {
-	f, err := os.Open(file.releasedPiecePath(me.p.Index()))
+func (me *filePieceImpl) writeReleasedFileTo(w io.Writer, fileIndex int, file file, extent segments.Extent) (written int64, err error) {
+	// Released fragments only exist for actual multi-file boundary pieces, and
+	// must never read an unrelated sibling torrent payload/part path (A-01).
+	if _, ok := me.t.fileExtentInBoundaryPiece(fileIndex, me.p.Index()); !ok {
+		err = ErrFileReleased
+		return
+	}
+	fragmentPath := file.releasedPiecePath(me.p.Index())
+	if me.t.isTorrentPayloadPath(fragmentPath) {
+		err = ErrFileReleased
+		return
+	}
+	f, err := os.Open(fragmentPath)
 	if errors.Is(err, fs.ErrNotExist) {
 		err = ErrFileReleased
 		return

@@ -80,12 +80,19 @@ func (ws *WebSeed) removeFilePieces(fi int) {
 	if ws.closed.IsSet() {
 		return
 	}
+	droppedToZero := false
 	for pi := range ws.t.Files()[fi].PieceIndices() {
 		if ws.client.Pieces.CheckedRemove(uint32(pi)) {
 			ws.t.decPieceAvailability(pieceIndex(pi))
+			if !droppedToZero && ws.t.piece(pi).availability() == 0 && !ws.t.pieceComplete(pi) && ws.t.piece(pi).purePriority() != PiecePriorityNone {
+				droppedToZero = true
+			}
 		}
 	}
 	ws.cl.updateWebseedRequestsWithReason("file unavailable on webseed")
+	if droppedToZero && !ws.t.closed.IsSet() {
+		ws.t.updateRequestsOfSharedBudgetLowOnRequests("file unavailable on webseed")
+	}
 }
 
 func (me *WebSeed) cancelAllRequests() {
@@ -362,7 +369,9 @@ func (ws *WebSeed) close() {
 			return true
 		})
 	}
-	ws.t.updateRequestsOfConnsLowOnRequests("WebSeed.onClose")
+	if !ws.t.closed.IsSet() {
+		ws.t.updateRequestsOfSharedBudgetLowOnRequests("WebSeed.onClose")
+	}
 }
 
 // Handle a chunk read from a response. Called with the Client lock held, which is released while

@@ -24,9 +24,10 @@ import (
 type pieceVerifyCount = int64
 
 type pieceState struct {
-	// The piece's v2 hash. Nil if not yet known or the info is not V2 compatible. A pointer rather
-	// than an inline array to keep Piece small; only v2 pieces pay for the allocation.
-	hashV2 *[32]byte
+	// The piece's v2 hash. Nil if not yet known or the info is not V2 compatible. An atomic
+	// pointer so chunk writers and storage readers outside the client lock can read it race-free
+	// while piece-layer installation publishes it without taking storageLock.
+	hashV2 atomic.Pointer[[32]byte]
 
 	// Piece-specific priority. There are other priorities like File and Reader.
 	priority PiecePriority
@@ -154,7 +155,7 @@ func (p Piece) Storage() storage.Piece {
 		pieceHash.Set(h)
 	} else if !p.hasPieceLayer() {
 		pieceHash.Set(p.mustGetOnlyFile().piecesRoot.UnwrapPtr()[:])
-	} else if hashV2 := p.state().hashV2; hashV2 != nil {
+	} else if hashV2 := p.state().hashV2.Load(); hashV2 != nil {
 		pieceHash.Set(hashV2[:])
 	}
 	return p.t.storage.PieceWithHash(p.Info(), pieceHash)
@@ -392,7 +393,9 @@ func (p Piece) SetPriority(prio PiecePriority) {
 // This is priority based only on piece, file and reader priorities.
 func (p Piece) purePriority() (ret PiecePriority) {
 	for _, f := range p.files() {
-		ret.Raise(f.prio)
+		if !f.releasing {
+			ret.Raise(f.prio)
+		}
 	}
 	if p.t.readerNowPieces().Contains(p.Index()) {
 		ret.Raise(PiecePriorityNow)
@@ -495,12 +498,13 @@ func (p Piece) mustGetOnlyFile() *File {
 func (p Piece) setV2Hash(v2h [32]byte) {
 	// See Torrent.onSetInfo. We want to trigger an initial check if appropriate, if we didn't yet
 	// have a piece hash (can occur with v2 when we don't start with piece layers).
-	p.t.storageLock.Lock()
-	s := p.state()
-	hadV2Hash := s.hashV2 != nil
-	s.hashV2 = &v2h
-	p.t.storageLock.Unlock()
+	h := v2h
+	hadV2Hash := p.state().hashV2.Swap(&h) != nil
 	if !hadV2Hash && !p.v1Hash().Ok {
+		// Reconcile pending bit & request order BEFORE updatePieceCompletion so
+		// afterSetPieceCompletion/openNewConns/needData never observe a stale
+		// pending bit on a known-complete v2 piece (A-11).
+		p.t.updatePiecePriority(p.Index(), "Piece.setV2Hash")
 		p.t.updatePieceCompletion(p.Index())
 		p.t.queueInitialPieceCheck(p.Index())
 	}
@@ -514,7 +518,7 @@ func (p Piece) haveHash() bool {
 	if !p.hasPieceLayer() {
 		return true
 	}
-	return p.state().hashV2 != nil
+	return p.state().hashV2.Load() != nil
 }
 
 func (p Piece) hasPieceLayer() bool {
@@ -524,7 +528,7 @@ func (p Piece) hasPieceLayer() bool {
 // TODO: This looks inefficient. It will rehash everytime it is called. The hashes should be
 // generated once.
 func (p Piece) obtainHashV2() (hash [32]byte, err error) {
-	if hashV2 := p.state().hashV2; hashV2 != nil {
+	if hashV2 := p.state().hashV2.Load(); hashV2 != nil {
 		hash = *hashV2
 		return
 	}

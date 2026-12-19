@@ -306,8 +306,8 @@ func TestPeerConnAcceptsSolicitedHashes(t *testing.T) {
 	// An answered request isn't made again.
 	qt.Assert(t, qt.IsFalse(cn.wireState.SentHashRequest(peerWire.HashRequestFromMessage(&msg))))
 	// Matching the requested root should promote the received file layer hashes into piece v2 hashes.
-	qt.Assert(t, qt.DeepEquals(tor.pieces[0].hashV2, &pieceHashes[0]))
-	qt.Assert(t, qt.DeepEquals(tor.pieces[1].hashV2, &pieceHashes[1]))
+	qt.Assert(t, qt.DeepEquals(tor.pieces[0].hashV2.Load(), &pieceHashes[0]))
+	qt.Assert(t, qt.DeepEquals(tor.pieces[1].hashV2.Load(), &pieceHashes[1]))
 }
 
 func TestPeerConnRejectsHashesForMissingRoot(t *testing.T) {
@@ -432,7 +432,8 @@ func TestRequestMissingHashesAfterSinglePieceFile(t *testing.T) {
 	// The reply arrives: the request is done, and b's piece hashes are set.
 	qt.Assert(t, qt.IsNil(c.wireState.RecvHashReject(sent[0])))
 	for i := 1; i < 5; i++ {
-		tor.pieces[i].hashV2 = &[32]byte{byte(i)}
+		h := [32]byte{byte(i)}
+		tor.pieces[i].hashV2.Store(&h)
 	}
 	c.requestMissingHashes()
 	qt.Check(t, qt.HasLen(slices.Collect(c.wireState.OutstandingHashRequests()), 0))
@@ -1006,19 +1007,19 @@ func TestPeerConnRejectsWrongHashes(t *testing.T) {
 			parts[1].Hashes[1] = [32]byte{5}
 		}
 		qt.Assert(t, qt.IsNil(cn.onReadHashes(&parts[0])))
-		qt.Check(t, qt.IsNil(cn.t.pieces[0].hashV2), qt.Commentf("set before all hashes arrived"))
+		qt.Check(t, qt.IsNil(cn.t.pieces[0].hashV2.Load()), qt.Commentf("set before all hashes arrived"))
 		err := cn.onReadHashes(&parts[1])
 		qt.Check(t, qt.Equals(cn.wireState.NumFilesReceivingHashes(), 0))
 		if correct {
 			qt.Assert(t, qt.IsNil(err))
 			for i := range pieceHashes {
-				qt.Check(t, qt.DeepEquals(cn.t.pieces[i].hashV2, &pieceHashes[i]))
+				qt.Check(t, qt.DeepEquals(cn.t.pieces[i].hashV2.Load(), &pieceHashes[i]))
 			}
 		} else {
 			qt.Assert(t, qt.IsNotNil(err))
 			qt.Check(t, qt.StringContains(err.Error(), "piece hashes for file"))
 			for i := range pieceHashes {
-				qt.Check(t, qt.IsNil(cn.t.pieces[i].hashV2))
+				qt.Check(t, qt.IsNil(cn.t.pieces[i].hashV2.Load()))
 			}
 		}
 	}

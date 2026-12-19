@@ -249,15 +249,17 @@ func (t *Torrent) acceptChunk(from chunkProvider, msg *pp.Message, intended bool
 	req := t.requestIndexFromRequest(ppReq)
 	modify := func(f func(*ConnStats)) { cs.modifyConnStats(t, t.cl, f) }
 
-	// Do we actually want this chunk?
-	if t.haveChunk(ppReq) {
+	piece := t.piece(ppReq.Index.Int())
+
+	// Do we actually want this chunk? Also reject late chunks while a piece is
+	// being hashed or its hash outcome is being marked in storage, so chunk
+	// writes cannot race hashing or MarkComplete.
+	if piece.state().check != pieceCheckIdle || t.haveChunk(ppReq) {
 		// panic(fmt.Sprintf("%+v", ppReq))
 		ChunksReceived.Add("redundant", 1)
 		modify(add(1, func(cs *ConnStats) *Count { return &cs.ChunksReadWasted }))
 		return nil
 	}
-
-	piece := t.piece(ppReq.Index.Int())
 
 	modify(add(1, func(cs *ConnStats) *Count { return &cs.ChunksReadUseful }))
 	modify(add(int64(len(msg.Piece)), func(cs *ConnStats) *Count { return &cs.BytesReadUsefulData }))
@@ -299,6 +301,9 @@ func (t *Torrent) acceptChunk(from chunkProvider, msg *pp.Message, intended bool
 // Applies the result of writing a chunk. Called with the Client lock held.
 func (t *Torrent) finishChunkWrite(w *pendingChunkWrite, err error) {
 	w.pw.decrementPendingWrites()
+	if t.closed.IsSet() {
+		return
+	}
 	if err != nil {
 		t.logger.WithDefaultLevel(log.Error).Printf("writing chunk %v received from %v: %v", w.req, w.from, err)
 		t.pendRequest(w.req)

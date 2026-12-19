@@ -3,6 +3,7 @@ package torrent
 import (
 	"context"
 	"iter"
+	"sync"
 
 	"github.com/RoaringBitmap/roaring/v2"
 	g "github.com/anacrolix/generics"
@@ -22,6 +23,9 @@ type File struct {
 	fi          metainfo.FileInfo
 	displayPath string
 	prio        PiecePriority
+	prioGen     uint64
+	releasing   bool
+	lifecycleMu sync.Mutex
 	piecesRoot  g.Option[infohash_v2.T]
 }
 
@@ -93,14 +97,14 @@ func (f *File) waitComplete(ctx context.Context, complete func() bool) error {
 	f.t.cl.lock()
 	defer f.t.cl.unlock()
 	for {
-		if complete() {
-			return nil
-		}
 		if f.t.closed.IsSet() {
 			return errTorrentClosed
 		}
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if complete() {
+			return nil
 		}
 		f.t.cl.event.Wait()
 	}
@@ -123,32 +127,113 @@ func (f *File) verifiedCompleteLocked() bool {
 	return true
 }
 
+// MissingPiecesAvailability returns the count of incomplete pieces overlapping
+// this file, and how many of those missing pieces currently have peer or
+// webseed availability > 0.
+func (f *File) MissingPiecesAvailability() (missing, available int) {
+	f.t.rLockDomain()
+	defer f.t.rUnlockDomain()
+	if f.length == 0 {
+		return 0, 0
+	}
+	for i := f.BeginPieceIndex(); i < f.EndPieceIndex(); i++ {
+		state := f.t.pieceState(i)
+		if state.Ok && state.Complete {
+			continue
+		}
+		missing++
+		if f.t.piece(i).availability() > 0 {
+			available++
+		}
+	}
+	return missing, available
+}
+
 // CloseWriter closes any cached write handle for this file in storage without
 // modifying or removing the file on disk.
 func (f *File) CloseWriter() error {
-	f.t.storageLock.RLock()
-	st := f.t.storage
-	f.t.storageLock.RUnlock()
-	if st == nil {
+	st, leave := f.t.enterStorageOp()
+	if leave == nil {
 		return errTorrentClosed
 	}
+	defer leave()
 	return st.CloseFileWriter(f.index)
 }
 
 // ReleaseStorage releases storage for a file that has been completed and handed
-// off to the caller.
+// off to the caller. Lifecycle operations are serialized per file via lifecycleMu;
+// release-in-progress suppresses priority-driven requests atomically under cl.lock()
+// while storage I/O runs outside cl.lock(). On success, file priority is cleared to
+// PiecePriorityNone before clearing releasing so a concurrent SetPriority cannot
+// resurrect downloads for released storage. On failure or panic, releasing is cleared
+// and effective piece priorities are unconditionally reconciled.
 func (f *File) ReleaseStorage() error {
-	f.t.storageLock.RLock()
-	st := f.t.storage
-	f.t.storageLock.RUnlock()
-	if st == nil {
+	f.lifecycleMu.Lock()
+	defer f.lifecycleMu.Unlock()
+
+	f.t.cl.lock()
+	if f.t.closed.IsSet() {
+		f.t.cl.unlock()
 		return errTorrentClosed
 	}
-	if err := st.MarkFileReleased(f.index); err != nil {
+	prevPrio := f.prio
+	prevGen := f.prioGen
+	f.releasing = true
+	f.prio = PiecePriorityNone
+	f.t.updatePiecePriorities(f.BeginPieceIndex(), f.EndPieceIndex(), "File.ReleaseStorage")
+	f.t.cl.unlock()
+
+	completed := false
+	defer func() {
+		if !completed {
+			f.t.cl.lock()
+			f.releasing = false
+			if !f.t.closed.IsSet() {
+				if f.prioGen == prevGen {
+					f.prio = prevPrio
+				}
+				f.t.updatePiecePriorities(f.BeginPieceIndex(), f.EndPieceIndex(), "File.ReleaseStorage.panic")
+			}
+			f.t.cl.unlock()
+		}
+	}()
+
+	var err error
+	if st, leave := f.t.enterStorageOp(); leave == nil {
+		err = errTorrentClosed
+	} else {
+		func() {
+			defer leave()
+			err = st.MarkFileReleased(f.index)
+		}()
+	}
+
+	f.t.cl.lock()
+	defer f.t.cl.unlock()
+	completed = true
+	if err != nil {
+		f.releasing = false
+		if !f.t.closed.IsSet() {
+			if f.prioGen == prevGen {
+				f.prio = prevPrio
+			}
+			// Always reconcile effective priorities after dropping suppression so any
+			// concurrent SetPriority during release immediately takes effect (A-05).
+			f.t.updatePiecePriorities(f.BeginPieceIndex(), f.EndPieceIndex(), "File.ReleaseStorage.rollback")
+		}
 		return err
 	}
-	for p := range f.Pieces() {
-		p.UpdateCompletion()
+	// Successful release wins over any SetPriority raced while storage was being
+	// removed: clear f.prio BEFORE clearing f.releasing so completion refresh
+	// cannot immediately requeue evicted pieces (A-05).
+	f.prio = PiecePriorityNone
+	f.releasing = false
+	if f.t.closed.IsSet() {
+		return nil
+	}
+	f.t.updatePiecePriorities(f.BeginPieceIndex(), f.EndPieceIndex(), "File.ReleaseStorage.done")
+	for i := range f.PieceIndices() {
+		f.t.updatePieceCompletion(i)
 	}
 	return nil
 }
@@ -156,32 +241,40 @@ func (f *File) ReleaseStorage() error {
 // DiscardStorage releases storage for a file without preserving completion.
 // Affected pieces are marked incomplete so future reads can request them again.
 func (f *File) DiscardStorage() error {
-	f.t.storageLock.RLock()
-	st := f.t.storage
-	f.t.storageLock.RUnlock()
-	if st == nil {
+	f.lifecycleMu.Lock()
+	defer f.lifecycleMu.Unlock()
+
+	st, leave := f.t.enterStorageOp()
+	if leave == nil {
 		return errTorrentClosed
 	}
-	if err := st.MarkFileDiscarded(f.index); err != nil {
+	var err error
+	func() {
+		defer leave()
+		err = st.MarkFileDiscarded(f.index)
+	}()
+	if err != nil {
 		return err
 	}
 	f.t.cl.lock()
+	defer f.t.cl.unlock()
+	if f.t.closed.IsSet() {
+		return nil
+	}
 	for i := range f.PieceIndices() {
 		f.t.pendAllChunkSpecs(i)
 		f.t.updatePieceCompletion(i)
 	}
-	f.t.cl.unlock()
 	return nil
 }
 
 // StorageState returns lifecycle state reported by the torrent storage backend.
 func (f *File) StorageState() (storage.FileState, error) {
-	f.t.storageLock.RLock()
-	st := f.t.storage
-	f.t.storageLock.RUnlock()
-	if st == nil {
+	st, leave := f.t.enterStorageOp()
+	if leave == nil {
 		return storage.FileState{}, errTorrentClosed
 	}
+	defer leave()
 	return st.FileState(f.index)
 }
 
@@ -365,6 +458,7 @@ func (f *File) NewReader() Reader {
 // Sets the minimum priority for pieces in the File.
 func (f *File) SetPriority(prio PiecePriority) {
 	f.t.cl.lock()
+	f.prioGen++
 	if prio != f.prio {
 		f.prio = prio
 		f.t.updatePiecePriorities(f.BeginPieceIndex(), f.EndPieceIndex(), "File.SetPriority")

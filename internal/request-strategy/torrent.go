@@ -10,5 +10,8 @@ type Torrent interface {
 	// didn't count them we could race ahead downloading and leave lots of pieces stuck in an
 	// intermediate state.
 	PieceCountUnverified(i int) bool
+	// Live peer/webseed availability for piece i (includes full seeders not reflected
+	// in cached piece-request-order snapshots).
+	PieceAvailability(i int) int
 	PieceLength() int64
 }

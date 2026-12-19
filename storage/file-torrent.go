@@ -1,6 +1,9 @@
 package storage
 
 import (
+	"bytes"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +18,8 @@ import (
 	"github.com/anacrolix/torrent/metainfo"
 	"github.com/anacrolix/torrent/segments"
 )
+
+const releasedMarkerHeader = "anacrolix-torrent-released-v1\n"
 
 type fileTorrentImpl struct {
 	info              *metainfo.Info
@@ -109,18 +114,32 @@ func (me *fileTorrentImpl) markFileReleased(fileIndex int) error {
 		f.mu.Unlock()
 		return fmt.Errorf("closing writer before releasing file: %w", closeErr)
 	}
+	var createdPaths []string
+	rollbackCreated := func() error {
+		var cleanupErr error
+		for i := len(createdPaths) - 1; i >= 0; i-- {
+			cleanupErr = errors.Join(cleanupErr, me.removeFilePath(createdPaths[i]))
+		}
+		return cleanupErr
+	}
 	if f.length() > 0 {
-		if err := me.writeReleasedBoundaryPieces(fileIndex, f); err != nil {
+		boundaryPaths, err := me.writeReleasedBoundaryPieces(fileIndex, f)
+		createdPaths = append(createdPaths, boundaryPaths...)
+		if err != nil {
+			cleanupErr := rollbackCreated()
 			f.mu.Unlock()
-			return err
+			return errors.Join(err, cleanupErr)
 		}
 	}
-	if err := me.writeReleasedFileMarker(f); err != nil {
+	markerPath, err := me.writeReleasedFileMarker(fileIndex, f)
+	if err != nil {
+		cleanupErr := rollbackCreated()
 		f.mu.Unlock()
-		return err
+		return errors.Join(err, cleanupErr)
 	}
+	createdPaths = append(createdPaths, markerPath)
 	if err := me.removeFileStorage(f); err != nil {
-		cleanupErr := me.removeReleasedFileStorage(f)
+		cleanupErr := rollbackCreated()
 		f.mu.Unlock()
 		return errors.Join(err, cleanupErr)
 	}
@@ -154,11 +173,12 @@ func (me *fileTorrentImpl) markFileDiscarded(fileIndex int) error {
 			return fmt.Errorf("refusing to remove non-empty file %q for zero-length torrent entry", f.safeOsPath)
 		}
 	}
+	ownedMarker, _ := me.ownsReleasedFileMarker(fileIndex, f)
 	f.released = false
-	err := errors.Join(
-		me.removeFileStorage(f),
-		me.removeReleasedFileStorage(f),
-	)
+	err := me.removeFileStorage(f)
+	if ownedMarker {
+		err = errors.Join(err, me.removeReleasedFileStorage(fileIndex, f))
+	}
 	f.mu.Unlock()
 	if err != nil {
 		return fmt.Errorf("discarding file storage: %w", err)
@@ -185,23 +205,116 @@ func (me *fileTorrentImpl) fileState(fileIndex int) (FileState, error) {
 	}, nil
 }
 
-func (me *fileTorrentImpl) writeReleasedFileMarker(f file) error {
-	modes := me.client.opts.modes()
-	if err := os.MkdirAll(filepath.Dir(f.releasedFilePath()), modes.dir); err != nil {
-		return err
-	}
-	marker, err := os.OpenFile(f.releasedFilePath(), os.O_CREATE|os.O_TRUNC|os.O_WRONLY, modes.file)
-	if err != nil {
-		return err
-	}
-	return marker.Close()
+func (me *fileTorrentImpl) releasedMarkerContent(fileIndex int) []byte {
+	return []byte(fmt.Sprintf("%s%s\n%d\n", releasedMarkerHeader, me.infoHash.HexString(), fileIndex))
 }
 
-func (me *fileTorrentImpl) removeReleasedFileStorage(f file) error {
+// ownsReleasedFileMarker reports whether f.releasedFilePath() exists and carries
+// this torrent + fileIndex's ownership header. Unrelated files (or markers from
+// another torrent/file) return owned=false so they are never deleted or trusted
+// for completion.
+func (me *fileTorrentImpl) ownsReleasedFileMarker(fileIndex int, f file) (owned bool, exists bool) {
+	p := f.releasedFilePath()
+	fi, err := os.Lstat(p)
+	if err != nil {
+		return false, !errors.Is(err, fs.ErrNotExist)
+	}
+	if !fi.Mode().IsRegular() {
+		return false, true
+	}
+	want := me.releasedMarkerContent(fileIndex)
+	if fi.Size() != int64(len(want)) {
+		return false, true
+	}
+	fp, err := os.Open(p)
+	if err != nil {
+		return false, true
+	}
+	defer fp.Close()
+	got, err := io.ReadAll(io.LimitReader(fp, int64(len(want))+1))
+	if err != nil {
+		return false, true
+	}
+	return bytes.Equal(got, want), true
+}
+
+// isTorrentPayloadPath reports whether targetPath matches any file's payload or
+// .part path in this torrent, preventing release artifacts from colliding with
+// legitimate sibling torrent files (e.g. a sibling literally named "a.bin.released").
+func (me *fileTorrentImpl) isTorrentPayloadPath(targetPath string) bool {
+	cleaned := filepath.Clean(targetPath)
+	for i := range me.files {
+		if me.isPadding(i) {
+			continue
+		}
+		sf := me.file(i)
+		if filepath.Clean(sf.safeOsPath) == cleaned {
+			return true
+		}
+		if me.partFiles() && filepath.Clean(sf.partFilePath()) == cleaned {
+			return true
+		}
+	}
+	return false
+}
+
+func (me *fileTorrentImpl) writeReleasedFileMarker(fileIndex int, f file) (string, error) {
+	modes := me.client.opts.modes()
+	outPath := f.releasedFilePath()
+	if me.isTorrentPayloadPath(outPath) {
+		return "", fmt.Errorf("released file marker %q collides with torrent payload path: %w", outPath, fs.ErrExist)
+	}
+	if err := os.MkdirAll(filepath.Dir(outPath), modes.dir); err != nil {
+		return "", err
+	}
+	marker, err := os.OpenFile(outPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, modes.file)
+	if err != nil {
+		return "", err
+	}
+	content := me.releasedMarkerContent(fileIndex)
+	if _, err := marker.Write(content); err != nil {
+		_ = marker.Close()
+		_ = os.Remove(outPath)
+		return "", err
+	}
+	if err := marker.Close(); err != nil {
+		_ = os.Remove(outPath)
+		return "", err
+	}
+	return outPath, nil
+}
+
+// fileBoundaryPieceIndices returns the at most two piece indices (first and last)
+// where a contiguous file can overlap neighboring files.
+func (me *fileTorrentImpl) fileBoundaryPieceIndices(f file) []int {
+	if f.length() == 0 {
+		return nil
+	}
+	begin, end := f.beginPieceIndex(), f.endPieceIndex()
+	if begin >= end {
+		return nil
+	}
+	last := end - 1
+	if last == begin {
+		return []int{begin}
+	}
+	return []int{begin, last}
+}
+
+func (me *fileTorrentImpl) removeReleasedFileStorage(fileIndex int, f file) error {
 	var err error
-	err = errors.Join(err, me.removeFilePath(f.releasedFilePath()))
-	for pieceIndex := f.beginPieceIndex(); pieceIndex < f.endPieceIndex(); pieceIndex++ {
-		err = errors.Join(err, me.removeFilePath(f.releasedPiecePath(pieceIndex)))
+	if !me.isTorrentPayloadPath(f.releasedFilePath()) {
+		err = errors.Join(err, me.removeFilePath(f.releasedFilePath()))
+	}
+	for _, pieceIndex := range me.fileBoundaryPieceIndices(f) {
+		if _, ok := me.fileExtentInBoundaryPiece(fileIndex, pieceIndex); !ok {
+			continue
+		}
+		p := f.releasedPiecePath(pieceIndex)
+		if me.isTorrentPayloadPath(p) {
+			continue
+		}
+		err = errors.Join(err, me.removeFilePath(p))
 	}
 	return err
 }
@@ -234,21 +347,24 @@ func (me *fileTorrentImpl) removeFilePath(path string) error {
 	return fmt.Errorf("removing %q: %w", path, err)
 }
 
-func (me *fileTorrentImpl) writeReleasedBoundaryPieces(fileIndex int, f file) error {
-	for pieceIndex := f.beginPieceIndex(); pieceIndex < f.endPieceIndex(); pieceIndex++ {
+func (me *fileTorrentImpl) writeReleasedBoundaryPieces(fileIndex int, f file) ([]string, error) {
+	var created []string
+	for _, pieceIndex := range me.fileBoundaryPieceIndices(f) {
 		fileExtent, ok := me.fileExtentInBoundaryPiece(fileIndex, pieceIndex)
 		if !ok {
 			continue
 		}
-		if err := me.writeReleasedBoundaryPiece(f, pieceIndex, fileExtent); err != nil {
-			return err
+		outPath, err := me.writeReleasedBoundaryPiece(f, pieceIndex, fileExtent)
+		if err != nil {
+			return created, err
 		}
+		created = append(created, outPath)
 	}
-	return nil
+	return created, nil
 }
 
 func (me *fileTorrentImpl) validateReleasedBoundaryPieces(fileIndex int, f file) error {
-	for pieceIndex := f.beginPieceIndex(); pieceIndex < f.endPieceIndex(); pieceIndex++ {
+	for _, pieceIndex := range me.fileBoundaryPieceIndices(f) {
 		fileExtent, ok := me.fileExtentInBoundaryPiece(fileIndex, pieceIndex)
 		if !ok {
 			continue
@@ -299,7 +415,7 @@ func (me *fileTorrentImpl) fileExtentInPieceWithSegmentCount(
 	return
 }
 
-func (me *fileTorrentImpl) writeReleasedBoundaryPiece(f file, pieceIndex int, extent segments.Extent) error {
+func (me *fileTorrentImpl) writeReleasedBoundaryPiece(f file, pieceIndex int, extent segments.Extent) (string, error) {
 	modes := me.client.opts.modes()
 	sourcePath := f.safeOsPath
 	if me.partFiles() {
@@ -310,31 +426,66 @@ func (me *fileTorrentImpl) writeReleasedBoundaryPiece(f file, pieceIndex int, ex
 	in, err := os.Open(sourcePath)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return fmt.Errorf("released file boundary source %q is missing: %w", sourcePath, err)
+			return "", fmt.Errorf("released file boundary source %q is missing: %w", sourcePath, err)
 		}
-		return fmt.Errorf("opening released file boundary source %q: %w", sourcePath, err)
+		return "", fmt.Errorf("opening released file boundary source %q: %w", sourcePath, err)
 	}
 	defer in.Close()
 	if _, err := in.Seek(extent.Start, io.SeekStart); err != nil {
-		return fmt.Errorf("seeking released file boundary %q: %w", sourcePath, err)
+		return "", fmt.Errorf("seeking released file boundary %q: %w", sourcePath, err)
 	}
 	outPath := f.releasedPiecePath(pieceIndex)
-	if err := os.MkdirAll(filepath.Dir(outPath), modes.dir); err != nil {
-		return err
+	if me.isTorrentPayloadPath(outPath) {
+		return "", fmt.Errorf("released boundary fragment %q collides with torrent payload path: %w", outPath, fs.ErrExist)
 	}
-	out, err := os.OpenFile(outPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, modes.file)
+	outDir := filepath.Dir(outPath)
+	if err := os.MkdirAll(outDir, modes.dir); err != nil {
+		return "", err
+	}
+	// Create temp file with O_CREATE|O_EXCL and configured creation mode so OS
+	// umask/default ACLs apply identically to payload files (NEW-04), then commit
+	// via renameNoReplace so an existing unrelated file at outPath is never overwritten.
+	tmp, tmpPath, err := openExclusiveTemp(outDir, ".released-boundary-", modes.file)
 	if err != nil {
-		return fmt.Errorf("creating released file boundary %q: %w", outPath, err)
+		return "", fmt.Errorf("creating temp released file boundary for %q: %w", outPath, err)
 	}
-	written, copyErr := io.CopyN(out, in, extent.Length)
-	closeErr := out.Close()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	written, copyErr := io.CopyN(tmp, in, extent.Length)
+	closeErr := tmp.Close()
 	if copyErr != nil {
-		return fmt.Errorf("copying released file boundary %q: wrote %d/%d: %w", sourcePath, written, extent.Length, copyErr)
+		return "", fmt.Errorf("copying released file boundary %q: wrote %d/%d: %w", sourcePath, written, extent.Length, copyErr)
 	}
 	if closeErr != nil {
-		return closeErr
+		return "", closeErr
 	}
-	return nil
+	if err := renameNoReplace(tmpPath, outPath); err != nil {
+		return "", fmt.Errorf("committing released file boundary %q: %w", outPath, err)
+	}
+	committed = true
+	return outPath, nil
+}
+
+func openExclusiveTemp(dir, prefix string, perm fs.FileMode) (*os.File, string, error) {
+	var rnd [8]byte
+	for range 32 {
+		if _, err := rand.Read(rnd[:]); err != nil {
+			return nil, "", err
+		}
+		p := filepath.Join(dir, prefix+hex.EncodeToString(rnd[:])+".tmp")
+		f, err := os.OpenFile(p, os.O_RDWR|os.O_CREATE|os.O_EXCL, perm)
+		if err == nil {
+			return f, p, nil
+		}
+		if !errors.Is(err, fs.ErrExist) {
+			return nil, "", err
+		}
+	}
+	return nil, "", fmt.Errorf("exhausted temp filename attempts in %q", dir)
 }
 
 func (me *fileTorrentImpl) loadReleasedFileMarkers() {
@@ -343,18 +494,26 @@ func (me *fileTorrentImpl) loadReleasedFileMarkers() {
 			continue
 		}
 		f := me.file(i)
-		if _, err := os.Stat(f.releasedFilePath()); err == nil {
-			if err := me.validateReleasedBoundaryPieces(i, f); err != nil {
-				me.logger().Warn("ignoring invalid released file marker", "file", f.safeOsPath, "err", err)
-				if err := me.removeReleasedFileStorage(f); err != nil {
-					me.logger().Warn("error removing invalid released file marker", "file", f.safeOsPath, "err", err)
-				}
-				continue
-			}
-			f.mu.Lock()
-			f.released = true
-			f.mu.Unlock()
+		owned, exists := me.ownsReleasedFileMarker(i, f)
+		if !exists {
+			continue
 		}
+		if !owned {
+			me.logger().Warn("ignoring unowned released file marker", "file", f.safeOsPath)
+			continue
+		}
+		if err := me.validateReleasedBoundaryPieces(i, f); err != nil {
+			me.logger().Warn("ignoring invalid owned released file marker", "file", f.safeOsPath, "err", err)
+			// Only unlink the marker we proved we own; leave any potentially unowned
+			// boundary files untouched.
+			if rmErr := me.removeFilePath(f.releasedFilePath()); rmErr != nil {
+				me.logger().Warn("error removing invalid owned released file marker", "file", f.safeOsPath, "err", rmErr)
+			}
+			continue
+		}
+		f.mu.Lock()
+		f.released = true
+		f.mu.Unlock()
 	}
 }
 
@@ -530,14 +689,18 @@ func (me *fileTorrentImpl) openFile(file file) (f fileReader, err error) {
 }
 
 func (me *fileTorrentImpl) openForWrite(file file) (_ fileWriter, err error) {
+	file.mu.RLock()
+	defer file.mu.RUnlock()
+	return me.openForWriteLocked(file)
+}
+
+// Caller must hold file.mu.RLock() (or Lock()).
+func (me *fileTorrentImpl) openForWriteLocked(file file) (_ fileWriter, err error) {
 	// It might be possible to have a writable handle shared files cache if we need it.
 	me.logger().Debug("openForWrite", "file.safeOsPath", file.safeOsPath)
-	file.mu.RLock()
 	if file.released {
-		file.mu.RUnlock()
 		return nil, ErrFileReleased
 	}
 	path := me.pathForWrite(&file)
-	file.mu.RUnlock()
 	return me.io.openForWrite(path, file.FileInfo.Length)
 }

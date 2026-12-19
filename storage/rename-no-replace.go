@@ -1,8 +1,6 @@
 package storage
 
 import (
-	"errors"
-	"io/fs"
 	"os"
 )
 
@@ -13,23 +11,14 @@ func renameNoReplace(from, to string) error {
 	return renameNoReplaceSys(from, to)
 }
 
-// Portable no-replace rename. A hard link fails if the target exists, and is atomic where it's
-// supported. Where hard links aren't supported, check for the target before renaming, which can
-// still race with something else creating it.
+// Portable no-replace rename. A hard link fails atomically with fs.ErrExist if the target exists.
+// Never falls back to a racy Lstat+os.Rename, which could overwrite an unrelated file created
+// concurrently. Once os.Link commits the target, temp-file cleanup is best-effort so callers track
+// the committed destination accurately.
 func renameNoReplaceFallback(from, to string) error {
-	err := os.Link(from, to)
-	if err == nil {
-		return os.Remove(from)
-	}
-	if errors.Is(err, fs.ErrExist) || errors.Is(err, fs.ErrNotExist) {
+	if err := os.Link(from, to); err != nil {
 		return err
 	}
-	_, err = os.Lstat(to)
-	if err == nil {
-		return &os.LinkError{Op: "rename", Old: from, New: to, Err: fs.ErrExist}
-	}
-	if !errors.Is(err, fs.ErrNotExist) {
-		return err
-	}
-	return os.Rename(from, to)
+	_ = os.Remove(from)
+	return nil
 }

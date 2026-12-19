@@ -236,6 +236,12 @@ func (r *reader) waitAvailable(
 ) (avail int64, err error) {
 	t := r.t
 	for {
+		if r.t.closed.IsSet() {
+			return 0, errTorrentClosed
+		}
+		if err = ctx.Err(); err != nil {
+			return 0, err
+		}
 		t.rLockDomain()
 		avail = r.available(pos, wanted)
 		readerCond := t.piece(int((r.offset + pos) / t.info.PieceLength)).state().readerCond.Signaled()
@@ -331,50 +337,64 @@ func (r *reader) readAt(ctx context.Context, b []byte, pos int64) (n int, err er
 	if remaining := r.length - pos; int64(len(b)) > remaining {
 		b = b[:remaining]
 	}
-	n, retryable, err := r.readOnceAt(ctx, b, pos)
-	if err == nil || !retryable {
+	for {
+		if r.t.closed.IsSet() {
+			return 0, errTorrentClosed
+		}
+		if err = ctx.Err(); err != nil {
+			return 0, err
+		}
+		var retryable bool
+		n, retryable, err = r.readOnceAt(ctx, b, pos)
+		if err == nil || !retryable {
+			return
+		}
+		r.slogger().Error("initial read failed", "err", err)
+
+		err = r.clearStorageReader()
+		if err != nil {
+			err = fmt.Errorf("closing storage reader after first read failed: %w", err)
+			return
+		}
+		r.storageReader = nil
+
+		n, retryable, err = r.readOnceAt(ctx, b, pos)
+		if err == nil || !retryable {
+			return
+		}
+		r.slogger().Error("read failed after reader reset", "err", err)
+
+		r.updatePieceCompletion(pos)
+		// The storage reader may hold a piece reader opened before the piece completion changed (for
+		// example chunks that have since been moved to completed storage), so open a fresh one.
+		err = r.clearStorageReader()
+		if err != nil {
+			err = fmt.Errorf("closing storage reader after completion resync: %w", err)
+			return
+		}
+
+		n, retryable, err = r.readOnceAt(ctx, b, pos)
+		if err == nil || !retryable {
+			return
+		}
+		r.slogger().Error("read failed after completion resync", "err", err)
+
+		if r.t.hasStorageCap() {
+			if r.t.closed.IsSet() {
+				return 0, errTorrentClosed
+			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return 0, ctxErr
+			}
+			continue
+		}
+
+		// There should have been something available, avail != 0 here.
+		if err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
 		return
 	}
-	r.slogger().Error("initial read failed", "err", err)
-
-	err = r.clearStorageReader()
-	if err != nil {
-		err = fmt.Errorf("closing storage reader after first read failed: %w", err)
-		return
-	}
-	r.storageReader = nil
-
-	n, retryable, err = r.readOnceAt(ctx, b, pos)
-	if err == nil || !retryable {
-		return
-	}
-	r.slogger().Error("read failed after reader reset", "err", err)
-
-	r.updatePieceCompletion(pos)
-	// The storage reader may hold a piece reader opened before the piece completion changed (for
-	// example chunks that have since been moved to completed storage), so open a fresh one.
-	err = r.clearStorageReader()
-	if err != nil {
-		err = fmt.Errorf("closing storage reader after completion resync: %w", err)
-		return
-	}
-
-	n, retryable, err = r.readOnceAt(ctx, b, pos)
-	if err == nil || !retryable {
-		return
-	}
-	r.slogger().Error("read failed after completion resync", "err", err)
-
-	if r.t.hasStorageCap() {
-		// Ensure params weren't modified (Go sux). Recurse to detect infinite loops.
-		return r.readAt(ctx, b, pos)
-	}
-
-	// There should have been something available, avail != 0 here.
-	if err == io.EOF {
-		err = io.ErrUnexpectedEOF
-	}
-	return
 }
 
 // We pass pos in case we go ahead and implement multiple reads per ReadAt.
