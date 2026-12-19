@@ -13,6 +13,7 @@ import (
 	"maps"
 	"math"
 	"math/rand"
+	"net/http"
 	"net/netip"
 	"net/url"
 	"slices"
@@ -3554,7 +3555,42 @@ func (t *Torrent) callbacks() *Callbacks {
 
 type AddWebSeedsOpt func(*webseed.Client)
 
-// TODO: Add a webseed http.Client option.
+// WebSeedHttpClient sets the HTTP client for a webseed.Client.
+func WebSeedHttpClient(hc *http.Client) AddWebSeedsOpt {
+	return func(c *webseed.Client) {
+		c.HttpClient = hc
+	}
+}
+
+// WebSeedRequestHeader adds headers to each webseed request. Headers set here replace any existing
+// configured values for the same keys.
+func WebSeedRequestHeader(header http.Header) AddWebSeedsOpt {
+	return func(c *webseed.Client) {
+		if c.RequestHeader == nil {
+			c.RequestHeader = make(http.Header)
+		}
+		for key, values := range header {
+			c.RequestHeader.Del(key)
+			for _, value := range values {
+				c.RequestHeader.Add(key, value)
+			}
+		}
+	}
+}
+
+// WebSeedUserAgent sets the User-Agent header for webseed requests.
+func WebSeedUserAgent(userAgent string) AddWebSeedsOpt {
+	return func(c *webseed.Client) {
+		c.UserAgent = userAgent
+	}
+}
+
+// WebSeedHttpRequestDirector sets a function that modifies each webseed request before it's sent.
+func WebSeedHttpRequestDirector(f func(*http.Request) error) AddWebSeedsOpt {
+	return func(c *webseed.Client) {
+		c.HttpRequestDirector = f
+	}
+}
 
 // Sets the WebSeed trailing path escaper for a webseed.Client.
 func WebSeedPathEscaper(custom webseed.PathEscaper) AddWebSeedsOpt {
@@ -3615,8 +3651,11 @@ func (t *Torrent) addWebSeed(url string, opts ...AddWebSeedsOpt) bool {
 		cl:               t.cl,
 		t:                t,
 		client: webseed.Client{
-			HttpClient:              t.cl.httpClient,
+			HttpClient:              t.cl.config.WebseedHttpClient,
 			Url:                     url,
+			RequestHeader:           t.cl.config.WebseedRequestHeader.Clone(),
+			UserAgent:               t.cl.config.HTTPUserAgent,
+			HttpRequestDirector:     t.cl.config.HttpRequestDirector,
 			MaxRequests:             defaultMaxRequests,
 			ResponseBodyRateLimiter: t.cl.config.DownloadRateLimiter,
 		},
