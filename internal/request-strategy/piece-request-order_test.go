@@ -5,6 +5,7 @@ import (
 	"unique"
 
 	"github.com/anacrolix/torrent/metainfo"
+	"github.com/anacrolix/torrent/types"
 	"github.com/bradfitz/iter"
 )
 
@@ -110,4 +111,19 @@ func BenchmarkPieceRequestOrder(b *testing.B) {
 	b.Run("AjwernerBtree", func(b *testing.B) {
 		benchmarkPieceRequestOrder(b, NewAjwernerBtree, func(index int) {}, numPieces)
 	})
+}
+
+func TestPieceOrderRanksUnavailableAfterAvailable(t *testing.T) {
+	pro := NewPieceOrder(NewTidwallBtree(), 2)
+	key0 := PieceRequestOrderKey{Index: 0}
+	key1 := PieceRequestOrderKey{Index: 1}
+	pro.Add(key0, PieceRequestOrderState{Priority: types.PiecePriorityNormal, Availability: 0})
+	pro.Add(key1, PieceRequestOrderState{Priority: types.PiecePriorityNormal, Availability: 1})
+	var got []int
+	for item := range pro.Iter {
+		got = append(got, item.Key.Index)
+	}
+	if len(got) != 2 || got[0] != 1 || got[1] != 0 {
+		t.Fatalf("unexpected piece order: %v, want [1 0]", got)
+	}
 }

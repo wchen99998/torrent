@@ -3,6 +3,7 @@ package requestStrategy
 import (
 	"bytes"
 	"cmp"
+	"math"
 
 	"github.com/anacrolix/multiless"
 
@@ -19,6 +20,13 @@ type (
 	ChunkSpec = types.ChunkSpec
 )
 
+func availabilityForOrder(availability int) int {
+	if availability == 0 {
+		return math.MaxInt
+	}
+	return availability
+}
+
 // Piece request ordering factoring in storage limits, user-assigned priority, network availability.
 // Is it missing the random piece affinity assigned per torrent? Can we do that deterministically
 // per-client?
@@ -29,10 +37,9 @@ func pieceOrderLess(i, j *PieceRequestOrderItem) multiless.Computation {
 	)).Bool(
 		j.State.Partial, i.State.Partial,
 	).Then(cmp.Compare(
-		// If this is done with relative availability, do we lose some determinism? If completeness
-		// is used, would that push this far enough down? What happens if we have a piece in the
-		// order, but it has availability 0?
-		i.State.Availability, j.State.Availability,
+		// Push unavailable (availability 0) pieces behind available pieces so unavailable pieces
+		// don't starve requestable pieces in streamed/partial-swarm torrents.
+		availabilityForOrder(i.State.Availability), availabilityForOrder(j.State.Availability),
 	)).Then(cmp.Compare(
 		i.Key.Index, j.Key.Index,
 	)).Lazy(func() multiless.Computation {
