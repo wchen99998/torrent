@@ -100,7 +100,7 @@ func GetPieceCompletionRange(pc PieceCompletion, ih infohash.T, begin, end int) 
 const (
 	sqlitePieceCompletionFileName = ".torrent.db"
 	boltPieceCompletionFileName   = ".torrent.bolt.db"
-	goariaSessionFileName         = "goaria.session"
+	queueSessionFileName          = "queue.session"
 )
 
 // Get the first file path component. We can't use filepath.Split because that breaks off the last
@@ -126,8 +126,8 @@ func isPieceCompletionFilePath(dir, filePath string) bool {
 	name := strings.ToLower(entry)
 	if strings.HasPrefix(name, sqlitePieceCompletionFileName) ||
 		strings.HasPrefix(name, boltPieceCompletionFileName) ||
-		strings.HasPrefix(name, goariaSessionFileName) ||
-		strings.HasPrefix(name, "."+goariaSessionFileName) {
+		strings.HasPrefix(name, queueSessionFileName) ||
+		strings.HasPrefix(name, "."+queueSessionFileName) {
 		return true
 	}
 	if entry != rel || entry == ".." {
@@ -145,7 +145,7 @@ func isPieceCompletionFilePath(dir, filePath string) bool {
 		sqlitePieceCompletionFileName + "-shm",
 		sqlitePieceCompletionFileName + "-journal",
 		boltPieceCompletionFileName,
-		goariaSessionFileName,
+		queueSessionFileName,
 	} {
 		dbInfo, err := os.Stat(filepath.Join(dir, dbName))
 		if err == nil && os.SameFile(entryInfo, dbInfo) {
